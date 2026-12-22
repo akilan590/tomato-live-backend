@@ -1,6 +1,6 @@
 # Tomato Live
 
-Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login and an authenticated liveness check.
+Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login, an authenticated liveness check and order creation.
 
 ## Build and run
 
@@ -38,11 +38,43 @@ The reserved prefixes are `/api/customers/**`, `/api/restaurants/**`, `/api/ride
 
 Import [the collection](postman/TomatoLive.postman_collection.json) and run the entire collection in order against a disposable development database. Override `baseUrl` if the app runs elsewhere. Each run creates one random customer and keeps credentials and the token in run-local variables. It checks registration, login, authenticated health and denial of an admin path. The denied request is stopped by security before routing. No admin controller is needed. Stop the local server with Ctrl+C.
 
+## Create an order
+
+Send `POST /api/orders` with `Content-Type: application/json`, `Authorization: Bearer <customer-token>` and `Idempotency-Key: <unique-key>`. Use a fresh UUID for each intended order and keep it for retries. Keys accept 1–128 visible ASCII characters excluding commas. Replace the restaurant ID below with an existing restaurant UUID.
+
+```json
+{
+  "restaurantId": "00000000-0000-0000-0000-000000000001",
+  "items": [
+    {"name": "Veg Pizza", "quantity": 2, "price": 150.00},
+    {"name": "Burger", "quantity": 1, "price": 100.00}
+  ]
+}
+```
+
+1. Spring Security requires the CUSTOMER role. The controller reads the customer UUID from the verified JWT. Request fields such as `customerId`, `total` and `status` are ignored.
+2. Validation requires 1–100 items with nonblank names of at most 150 characters, positive integer quantities and positive unit prices with up to two decimal places.
+3. Within one transaction, the service locks the customer row before checking for an existing order. Concurrent requests for that customer wait for the transaction to finish. Different customers can order independently. PostgreSQL also enforces uniqueness on `(customer_id, idempotency_key)`.
+4. For a new key, the service checks the restaurant exists. Each line multiplies unit price by quantity using BigDecimal. The example yields 300.00 + 100.00 = 400.00. Prices come from the request because there is no menu catalog yet. A real checkout should use authoritative menu prices.
+5. JPA saves the order and its items together through cascade persist. Any failed insert rolls back the transaction. The response includes the order ID, customer and restaurant IDs, null rider ID, ordered item details, PLACED status, total and timestamps.
+
+| HTTP | Meaning |
+| --- | --- |
+| 201 | New order created |
+| 200 | Same customer, key, restaurant and ordered items. Returns the existing order with the same IDs. |
+| 400 | Missing or invalid key, invalid input or total above 9,999,999,999.99 |
+| 401 / 403 | Missing or invalid credentials / wrong role |
+| 404 | Unknown restaurant |
+| 409 | Same customer and key with a different restaurant or different items |
+| 500 | Unexpected failure, with internal details omitted from the response |
+
+Run [the order collection](postman/Orders.postman_collection.json) against a disposable development database. Set `restaurantId` to a restaurant already in the database and override `baseUrl` if needed. Run the requests in sequence to register, log in, create an order, retry it and check a conflicting request. Each run leaves one customer and one order with two items.
+
 ## Development database
 
 Use a dedicated development database. The `dev` profile in `application-dev.properties` enables Hibernate's `ddl-auto=update` to create missing tables and update the schema. The database itself must already exist and the database user needs schema creation privileges. Without this profile, automatic schema changes stay disabled. Use versioned migrations before deploying schema changes to production.
 
-To run repository and authentication integration tests, set the three database variables above to point to a disposable PostgreSQL database and set JWT_SECRET as shown above. Tests roll back their rows, but schema changes persist. Without the flag, Maven runs only the standalone tests.
+To run repository, authentication and order integration tests, point the three database variables above to a disposable PostgreSQL database and set JWT_SECRET as shown above. Order tests commit fixtures for concurrent requests and remove them afterward. Schema changes persist. Without the flag, Maven runs only the standalone tests.
 
 ```powershell
 $env:RUN_DB_TESTS = 'true'
@@ -60,6 +92,7 @@ Each repository extends `JpaRepository<Entity, UUID>`. Spring Data provides save
 | Restaurant · restaurants | RestaurantRepository | Stores the business name, fixed coordinates and creation time for one restaurant account. |
 | Rider · riders | RiderRepository | Stores capacity, availability and the latest location for one rider account. The name comes from the account. Riders start offline with no location. |
 | Order · orders | OrderRepository | Stores a customer's order at a restaurant. It starts in PLACED with no rider. The total uses BigDecimal and PostgreSQL numeric(12,2). |
+| OrderItem · order_items | Saved through Order | Stores each line's name, quantity, price and subtotal. A unique line number per order preserves item order for retries. |
 
 Rider and restaurant profiles use their account UUID as both primary key and foreign key. An order requires a customer and a restaurant. Its optional rider must reference an existing rider profile when present. Each can appear on many orders. References point in one direction, so accounts and profiles do not load collections of orders. Constructors check account roles. Foreign keys enforce existence, while direct SQL can bypass the Java role checks.
 

@@ -1,15 +1,20 @@
 package com.tomato.live.exception;
 
 import com.tomato.live.dto.ApiError;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.ErrorResponse;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.server.ResponseStatusException;
 
 @RestControllerAdvice
 public class ApiExceptionHandler {
+    private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
+
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ApiError> invalidFields(MethodArgumentNotValidException ex) {
         var error = ex.getBindingResult().getFieldErrors().getFirst();
@@ -26,5 +31,15 @@ public class ApiExceptionHandler {
     public ResponseEntity<ApiError> requestFailed(ResponseStatusException ex) {
         return ResponseEntity.status(ex.getStatusCode())
                 .body(new ApiError(ex.getStatusCode().value(), ex.getReason()));
+    }
+
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<ApiError> unexpected(Exception ex) {
+        if (ex instanceof ErrorResponse error && error.getStatusCode().is4xxClientError()) {
+            return ResponseEntity.status(error.getStatusCode()).headers(error.getHeaders())
+                    .body(new ApiError(error.getStatusCode().value(), error.getBody().getTitle()));
+        }
+        log.error("Unexpected request failure", ex);
+        return ResponseEntity.internalServerError().body(new ApiError(500, "Internal server error"));
     }
 }
