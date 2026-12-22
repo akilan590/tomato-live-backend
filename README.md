@@ -1,6 +1,6 @@
 # Tomato Live
 
-Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login, an authenticated liveness check and order creation.
+Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login, an authenticated liveness check, order creation and order status updates.
 
 ## Build and run
 
@@ -69,6 +69,36 @@ Send `POST /api/orders` with `Content-Type: application/json`, `Authorization: B
 | 500 | Unexpected failure, with internal details omitted from the response |
 
 Run [the order collection](postman/Orders.postman_collection.json) against a disposable development database. Set `restaurantId` to a restaurant already in the database and override `baseUrl` if needed. Run the requests in sequence to register, log in, create an order, retry it and check a conflicting request. Each run leaves one customer and one order with two items.
+
+## Update an order
+
+Send `POST /api/orders/{id}/status` with a bearer token, JSON content type and a named status. For example, the owning restaurant accepts a placed order with this body.
+
+```json
+{"status":"ACCEPTED"}
+```
+
+The forward sequence is `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`. Each request advances one step or changes an eligible order to `CANCELLED`. Restaurant rejection uses `CANCELLED`. Both `DELIVERED` and `CANCELLED` are final.
+
+| Actor | Allowed changes |
+| --- | --- |
+| Customer | Cancel their own PLACED order |
+| Restaurant | Accept or mark ready for their own restaurant. Cancel from PLACED, ACCEPTED or READY |
+| Rider | Mark an assigned order picked up or delivered. Cannot cancel |
+| Admin | Advance any order one legal step or cancel any nonterminal order, including after pickup |
+
+1. The controller obtains the actor ID and role from the validated JWT. The service checks the current account role and compares the ID to the order's customer, restaurant or assigned rider. Request body identity fields have no effect.
+2. The service checks permission for the action. The order checks the current state, cancellation window and assignment requirement. Pickup and delivery require an assigned rider even for admins. This milestone does not create assignments or check payment.
+3. Hibernate flushes the change inside the transaction. The `@Version` field makes each update conditional on the version read. If two requests read the same version, only one can update it. The losing request gets 409. A request arriving after commit is checked against the new state.
+4. Success returns 200 with the full order, including the updated timestamp. Hibernate sets order timestamps using the application clock so a stale write can be identified by its affected row count. Errors use the existing `status` and `message` JSON fields. Invalid UUIDs, missing or unknown statuses and numeric enum values return 400. Authentication failures return 401, role or ownership failures 403, and missing orders 404. Illegal transitions, repeated states, closed cancellation windows and concurrent write conflicts return 409.
+
+The development profile adds the version column automatically. For an existing PostgreSQL schema managed outside Hibernate, apply the equivalent migration before starting the new build.
+
+```sql
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS version bigint NOT NULL DEFAULT 0;
+```
+
+Run [the status collection](postman/OrderStatus.postman_collection.json) with a local Postman environment containing `customerToken`, `restaurantToken` (raw JWTs without the Bearer prefix) and the matching `restaurantId`. Override `baseUrl` if needed. The collection creates a new order and ends by cancelling it. The integration suite supplies a test-only rider assignment and checks pickup, delivery, admin actions and conflicting updates.
 
 ## Development database
 

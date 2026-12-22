@@ -5,6 +5,7 @@ import com.tomato.live.dto.OrderItemRequest;
 import com.tomato.live.dto.OrderResponse;
 import com.tomato.live.entity.Order;
 import com.tomato.live.entity.OrderItem;
+import com.tomato.live.entity.OrderStatus;
 import com.tomato.live.entity.Restaurant;
 import com.tomato.live.entity.User;
 import com.tomato.live.entity.UserRole;
@@ -65,6 +66,38 @@ public class OrderService {
         }
         orders.saveAndFlush(order);
         return new Result(OrderResponse.from(order), true);
+    }
+
+    @Transactional
+    public OrderResponse updateStatus(UUID orderId, UUID actorId, UserRole role, OrderStatus next) {
+        User actor = users.findById(actorId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Account not found"));
+        if (actor.getRole() != role) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Account role changed. Sign in again");
+        }
+        Order order = orders.findById(orderId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found"));
+        if (!canUpdate(order, actorId, role, next)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Not authorized to update this order");
+        }
+        if (!order.tryTransitionTo(next, role)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Cannot change order from " + order.getStatus() + " to " + next + " as " + role);
+        }
+        // Check the version and populate updatedAt before mapping the response.
+        orders.flush();
+        return OrderResponse.from(order);
+    }
+
+    private boolean canUpdate(Order order, UUID actorId, UserRole role, OrderStatus next) {
+        return switch (role) {
+            case CUSTOMER -> order.getCustomer().getId().equals(actorId) && next == OrderStatus.CANCELLED;
+            case RESTAURANT -> order.getRestaurant().getId().equals(actorId)
+                    && (next == OrderStatus.ACCEPTED || next == OrderStatus.READY || next == OrderStatus.CANCELLED);
+            case RIDER -> order.getRider() != null && order.getRider().getId().equals(actorId)
+                    && (next == OrderStatus.PICKED_UP || next == OrderStatus.DELIVERED);
+            case ADMIN -> true;
+        };
     }
 
     private boolean matches(Order order, CreateOrderRequest request) {

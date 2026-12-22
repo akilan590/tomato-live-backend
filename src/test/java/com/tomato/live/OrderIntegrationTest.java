@@ -1,13 +1,18 @@
 package com.tomato.live;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tomato.live.dto.OrderResponse;
 import com.tomato.live.entity.Restaurant;
+import com.tomato.live.entity.Rider;
 import com.tomato.live.entity.User;
 import com.tomato.live.entity.UserRole;
 import com.tomato.live.repository.RestaurantRepository;
+import com.tomato.live.repository.RiderRepository;
 import com.tomato.live.repository.UserRepository;
 import com.tomato.live.security.JwtService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -39,6 +44,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @EnabledIfEnvironmentVariable(named = "RUN_DB_TESTS", matches = "true")
 class OrderIntegrationTest {
     @Autowired MockMvc mvc;
+    @Autowired ObjectMapper json;
+    @Autowired RiderRepository riders;
     @Autowired JwtService tokens;
     @Autowired UserRepository users;
     @Autowired RestaurantRepository restaurants;
@@ -79,6 +86,7 @@ class OrderIntegrationTest {
         transaction.executeWithoutResult(status -> {
             db.update("delete from order_items where order_id in (select id from orders where restaurant_id=?)", owner.getId());
             db.update("delete from orders where restaurant_id=?", owner.getId());
+            riders.deleteAllById(accounts);
             restaurants.deleteById(owner.getId());
             users.deleteAllById(accounts);
         });
@@ -89,6 +97,129 @@ class OrderIntegrationTest {
         if (jwt != null) request.header("Authorization", "Bearer " + jwt);
         if (requestKey != null) request.header("Idempotency-Key", requestKey);
         return mvc.perform(request);
+    }
+
+    private OrderResponse createOrder() throws Exception {
+        var response = send(token, key, body).andExpect(status().isCreated()).andReturn().getResponse();
+        return json.readValue(response.getContentAsByteArray(), OrderResponse.class);
+    }
+
+    private ResultActions update(User actor, UUID orderId, String next) throws Exception {
+        return mvc.perform(post("/api/orders/{id}/status", orderId)
+                .header("Authorization", "Bearer " + tokens.issue(actor))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(java.util.Map.of("status", next))));
+    }
+
+    private User assignTestRider(UUID orderId) {
+        return transaction.execute(status -> {
+            User courier = account(UserRole.RIDER);
+            riders.saveAndFlush(new Rider(courier, 2));
+            db.update("update orders set rider_id=? where id=?", courier.getId(), orderId);
+            return courier;
+        });
+    }
+
+    @Test
+    void restaurantPreparesAndOnlyAssignedRiderCanCompleteDelivery() throws Exception {
+        OrderResponse order = createOrder();
+        UUID id = order.id();
+        var accepted = update(owner, id, "ACCEPTED").andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(id.toString()))
+                .andExpect(jsonPath("$.status").value("ACCEPTED"))
+                .andExpect(jsonPath("$.total").value(400.0)).andReturn().getResponse();
+        var saved = json.readValue(accepted.getContentAsByteArray(), OrderResponse.class);
+        assertThat(saved.updatedAt()).isAfter(order.updatedAt());
+        update(customer, id, "CANCELLED").andExpect(status().isConflict());
+        update(owner, id, "READY").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("READY"));
+        User stranger = account(UserRole.RIDER);
+        update(stranger, id, "PICKED_UP").andExpect(status().isForbidden());
+        User rider = assignTestRider(id);
+        update(stranger, id, "PICKED_UP").andExpect(status().isForbidden());
+        update(rider, id, "CANCELLED").andExpect(status().isForbidden());
+        update(rider, id, "DELIVERED").andExpect(status().isConflict());
+        update(rider, id, "PICKED_UP").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PICKED_UP"));
+        update(owner, id, "CANCELLED").andExpect(status().isConflict());
+        update(rider, id, "DELIVERED").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("DELIVERED"));
+        update(account(UserRole.ADMIN), id, "CANCELLED").andExpect(status().isConflict());
+        assertThat(db.queryForObject("select status from orders where id=?", String.class, id)).isEqualTo("DELIVERED");
+    }
+
+    @Test
+    void rejectsSkippedStepsForeignAccountsAndSpoofedIdentity() throws Exception {
+        UUID id = createOrder().id();
+        update(owner, id, "READY").andExpect(status().isConflict()).andExpect(jsonPath("$.status").value(409));
+        update(account(UserRole.RESTAURANT), id, "ACCEPTED").andExpect(status().isForbidden());
+        update(customer, id, "ACCEPTED").andExpect(status().isForbidden());
+        mvc.perform(post("/api/orders/{id}/status", id)
+                .header("Authorization", "Bearer " + tokens.issue(account(UserRole.CUSTOMER)))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"status":"CANCELLED","customerId":"%s","role":"ADMIN"}
+                        """.formatted(customer.getId())))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.status").value(403));
+        update(customer, id, "CANCELLED").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CANCELLED"));
+        update(owner, id, "ACCEPTED").andExpect(status().isConflict());
+        update(customer, id, "CANCELLED").andExpect(status().isConflict());
+    }
+
+    @Test
+    void restaurantCanCancelReadyOrder() throws Exception {
+        UUID id = createOrder().id();
+        update(owner, id, "ACCEPTED").andExpect(status().isOk());
+        update(owner, id, "ACCEPTED").andExpect(status().isConflict());
+        update(owner, id, "READY").andExpect(status().isOk());
+        update(owner, id, "CANCELLED").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CANCELLED"));
+    }
+
+    @Test
+    void adminFollowsSequenceAndCanCancelAfterPickup() throws Exception {
+        UUID id = createOrder().id();
+        User admin = account(UserRole.ADMIN);
+        update(admin, id, "READY").andExpect(status().isConflict());
+        update(admin, id, "ACCEPTED").andExpect(status().isOk());
+        update(admin, id, "READY").andExpect(status().isOk());
+        update(admin, id, "PICKED_UP").andExpect(status().isConflict());
+        assignTestRider(id);
+        update(admin, id, "PICKED_UP").andExpect(status().isOk());
+        update(admin, id, "CANCELLED").andExpect(status().isOk());
+        update(admin, id, "DELIVERED").andExpect(status().isConflict());
+    }
+
+    @Test
+    void validatesAuthenticationStatusAndOrderId() throws Exception {
+        UUID id = UUID.randomUUID();
+        mvc.perform(post("/api/orders/{id}/status", id)).andExpect(status().isUnauthorized());
+        update(owner, id, "ACCEPTED").andExpect(status().isNotFound()).andExpect(jsonPath("$.status").value(404));
+        for (String payload : List.of("{}", "{\"status\":1}", "{\"status\":\"UNKNOWN\"}")) {
+            mvc.perform(post("/api/orders/{id}/status", id).header("Authorization", "Bearer " + token)
+                    .contentType(MediaType.APPLICATION_JSON).content(payload))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value(400));
+        }
+        mvc.perform(post("/api/orders/invalid/status").header("Authorization", "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"status\":\"CANCELLED\"}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value(400));
+    }
+
+    @RepeatedTest(5)
+    void acceptanceAndCustomerCancellationCannotBothWin() throws Exception {
+        UUID id = createOrder().id();
+        var start = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var acceptance = pool.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return update(owner, id, "ACCEPTED").andReturn().getResponse().getStatus();
+            });
+            var cancellation = pool.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return update(customer, id, "CANCELLED").andReturn().getResponse().getStatus();
+            });
+            int accepted = acceptance.get(15, TimeUnit.SECONDS);
+            assertThat(List.of(accepted, cancellation.get(15, TimeUnit.SECONDS))).containsExactlyInAnyOrder(200, 409);
+            assertThat(db.queryForObject("select status from orders where id=?", String.class, id))
+                    .isEqualTo(accepted == 200 ? "ACCEPTED" : "CANCELLED");
+            assertThat(db.queryForObject("select version from orders where id=?", Long.class, id)).isOne();
+        }
     }
 
     private void verifyRows() {

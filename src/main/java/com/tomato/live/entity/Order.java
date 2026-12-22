@@ -16,8 +16,8 @@ import jakarta.persistence.OneToMany;
 import jakarta.persistence.OrderBy;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
+import jakarta.persistence.Version;
 import org.hibernate.annotations.ColumnDefault;
-import org.hibernate.annotations.SourceType;
 import org.hibernate.annotations.Check;
 import org.hibernate.annotations.CreationTimestamp;
 import org.hibernate.annotations.UpdateTimestamp;
@@ -39,6 +39,11 @@ public class Order {
     @Id
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
+
+    @Version
+    @ColumnDefault("0")
+    @Column(nullable = false)
+    private long version;
 
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     @JoinColumn(name = "customer_id", nullable = false)
@@ -67,11 +72,11 @@ public class Order {
     @Column(nullable = false, precision = 12, scale = 2)
     private BigDecimal total;
 
-    @CreationTimestamp(source = SourceType.DB)
+    @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
-    @UpdateTimestamp(source = SourceType.DB)
+    @UpdateTimestamp
     @Column(nullable = false)
     private Instant updatedAt;
 
@@ -121,6 +126,30 @@ public class Order {
 
     public OrderStatus getStatus() {
         return status;
+    }
+
+    public boolean tryTransitionTo(OrderStatus next, UserRole role) {
+        if (status == OrderStatus.DELIVERED || status == OrderStatus.CANCELLED) {
+            return false;
+        }
+        boolean allowed = switch (next) {
+            case PLACED -> false;
+            case ACCEPTED -> status == OrderStatus.PLACED;
+            case READY -> status == OrderStatus.ACCEPTED;
+            case PICKED_UP -> status == OrderStatus.READY && rider != null;
+            case DELIVERED -> status == OrderStatus.PICKED_UP && rider != null;
+            case CANCELLED -> switch (role) {
+                case CUSTOMER -> status == OrderStatus.PLACED;
+                case RESTAURANT -> status != OrderStatus.PICKED_UP;
+                case RIDER -> false;
+                case ADMIN -> true;
+            };
+        };
+        if (!allowed) {
+            return false;
+        }
+        status = next;
+        return true;
     }
 
     public BigDecimal getTotal() {

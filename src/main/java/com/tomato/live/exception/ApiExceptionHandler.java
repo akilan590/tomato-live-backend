@@ -3,12 +3,14 @@ package com.tomato.live.exception;
 import com.tomato.live.dto.ApiError;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.ErrorResponse;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
 
 @RestControllerAdvice
@@ -31,6 +33,16 @@ public class ApiExceptionHandler {
     public ResponseEntity<ApiError> requestFailed(ResponseStatusException ex) {
         return ResponseEntity.status(ex.getStatusCode())
                 .body(new ApiError(ex.getStatusCode().value(), ex.getReason()));
+    }
+
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<ApiError> invalidParameter(MethodArgumentTypeMismatchException ex) {
+        return ResponseEntity.badRequest().body(new ApiError(400, "Invalid parameter " + ex.getName()));
+    }
+
+    @ExceptionHandler(OptimisticLockingFailureException.class)
+    public ResponseEntity<ApiError> concurrentUpdate() {
+        return ResponseEntity.status(409).body(new ApiError(409, "Concurrent update. Reload before retrying"));
     }
 
     @ExceptionHandler(Exception.class)

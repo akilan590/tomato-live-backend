@@ -2,12 +2,15 @@ package com.tomato.live.controller;
 
 import com.tomato.live.dto.CreateOrderRequest;
 import com.tomato.live.dto.OrderResponse;
+import com.tomato.live.dto.UpdateOrderStatusRequest;
+import com.tomato.live.entity.UserRole;
 import com.tomato.live.service.OrderService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -34,5 +37,13 @@ public class OrderController {
         }
         var result = orders.create(UUID.fromString(jwt.getSubject()), key, request);
         return ResponseEntity.status(result.created() ? HttpStatus.CREATED : HttpStatus.OK).body(result.order());
+    }
+
+    @PostMapping("/api/orders/{id}/status")
+    public OrderResponse updateStatus(@PathVariable UUID id, @AuthenticationPrincipal Jwt jwt,
+                                      @Valid @RequestBody UpdateOrderStatusRequest request) {
+        UUID actorId = UUID.fromString(jwt.getSubject());
+        UserRole role = UserRole.valueOf(jwt.getClaimAsString("role"));
+        return orders.updateStatus(id, actorId, role, request.status());
     }
 }
