@@ -13,6 +13,27 @@
       "value": ""
     }
   ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "if (pm.request.url.toString().endsWith('/api/payments/webhook') && pm.info.requestName !== 'Reject missing signature') {",
+          "    const CryptoJS = require('crypto-js');",
+          "    const secret = pm.environment.get('PAYMENT_WEBHOOK_SECRET');",
+          "    if (!secret) throw new Error('Set PAYMENT_WEBHOOK_SECRET in the local Postman environment');",
+          "    const age = pm.info.requestName === 'Reject stale signature' ? 360 : 0;",
+          "    const timestamp = Math.floor(Date.now() / 1000) - age;",
+          "    const raw = pm.variables.replaceIn(pm.request.body.raw);",
+          "    const signed = pm.info.requestName === 'Reject incorrect signature' ? raw + ' ' : raw;",
+          "    const signature = CryptoJS.HmacSHA256(timestamp + '.' + signed, secret).toString(CryptoJS.enc.Hex);",
+          "    pm.request.headers.upsert({key: 'X-Signature', value: 't=' + timestamp + ',v1=' + signature});",
+          "}"
+        ]
+      }
+    }
+  ],
   "item": [
     {
       "name": "Create test order",
@@ -116,6 +137,214 @@
               "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
               "const body = pm.response.json();",
               "pm.test('Error response', () => { pm.expect(body.status).to.equal(409); pm.expect(body.message).to.be.a('string').and.not.empty; });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Reject unpaid acceptance",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/orders/{{orderId}}/status",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{restaurantToken}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"status\":\"ACCEPTED\"}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+              "const body = pm.response.json();",
+              "pm.test('Error response', () => { pm.expect(body.status).to.equal(409); pm.expect(body.message).to.be.a('string').and.not.empty; });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Reject missing signature",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/payments/webhook",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"id\":\"payment-{{orderId}}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"{{orderId}}\",\"amount\":400.00}}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 401', () => pm.response.to.have.status(401));",
+              "pm.test('Webhook response', () => pm.expect(pm.response.json().status).to.equal(401));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Reject incorrect signature",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/payments/webhook",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"id\":\"payment-{{orderId}}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"{{orderId}}\",\"amount\":400.00}}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 401', () => pm.response.to.have.status(401));",
+              "pm.test('Webhook response', () => pm.expect(pm.response.json().status).to.equal(401));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Reject stale signature",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/payments/webhook",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"id\":\"payment-{{orderId}}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"{{orderId}}\",\"amount\":400.00}}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 401', () => pm.response.to.have.status(401));",
+              "pm.test('Webhook response', () => pm.expect(pm.response.json().status).to.equal(401));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Reject mismatched amount",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/payments/webhook",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"id\":\"payment-{{orderId}}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"{{orderId}}\",\"amount\":399.99}}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 400', () => pm.response.to.have.status(400));",
+              "pm.test('Webhook response', () => pm.expect(pm.response.json().status).to.equal(400));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Verify payment",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/payments/webhook",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"id\":\"payment-{{orderId}}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"{{orderId}}\",\"amount\":400.00}}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "pm.test('Webhook response', () => pm.expect(pm.response.json().status).to.equal('processed'));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Retry payment",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/payments/webhook",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"id\":\"payment-{{orderId}}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"{{orderId}}\",\"amount\":400.00}}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "pm.test('Webhook response', () => pm.expect(pm.response.json().status).to.equal('processed'));"
             ]
           }
         }

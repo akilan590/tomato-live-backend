@@ -16,6 +16,7 @@ import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.MockMvcPrint;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -26,6 +27,8 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -43,6 +46,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @EnabledIfEnvironmentVariable(named = "RUN_DB_TESTS", matches = "true")
 class OrderIntegrationTest {
+    @Value("${app.payment.webhook-secret}") String webhookSecret;
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired RiderRepository riders;
@@ -84,6 +88,7 @@ class OrderIntegrationTest {
     @AfterEach
     void cleanup() {
         transaction.executeWithoutResult(status -> {
+            db.update("delete from payments where order_id in (select id from orders where restaurant_id=?)", owner.getId());
             db.update("delete from order_items where order_id in (select id from orders where restaurant_id=?)", owner.getId());
             db.update("delete from orders where restaurant_id=?", owner.getId());
             riders.deleteAllById(accounts);
@@ -102,6 +107,28 @@ class OrderIntegrationTest {
     private OrderResponse createOrder() throws Exception {
         var response = send(token, key, body).andExpect(status().isCreated()).andReturn().getResponse();
         return json.readValue(response.getContentAsByteArray(), OrderResponse.class);
+    }
+
+    private String event(UUID orderId, String amount) {
+        return """
+                {"id":"%s", "type":"payment.succeeded",
+                 "data":{"order_id":"%s","amount":%s}}
+                """.formatted(key, orderId, amount);
+    }
+
+    private ResultActions webhook(String raw, String signature) throws Exception {
+        var request = post("/api/payments/webhook").contentType(MediaType.APPLICATION_JSON)
+                .content(raw.getBytes(StandardCharsets.UTF_8));
+        if (signature != null) request.header("X-Signature", signature);
+        return mvc.perform(request);
+    }
+
+    private ResultActions signed(String raw) throws Exception {
+        return webhook(raw, WebhookSignatureTest.signature(webhookSecret, Instant.now().getEpochSecond(), raw));
+    }
+
+    private void pay(UUID id) throws Exception {
+        signed(event(id, "400.00")).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("processed"));
     }
 
     private ResultActions update(User actor, UUID orderId, String next) throws Exception {
@@ -124,6 +151,7 @@ class OrderIntegrationTest {
     void restaurantPreparesAndOnlyAssignedRiderCanCompleteDelivery() throws Exception {
         OrderResponse order = createOrder();
         UUID id = order.id();
+        pay(id);
         var accepted = update(owner, id, "ACCEPTED").andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(id.toString()))
                 .andExpect(jsonPath("$.status").value("ACCEPTED"))
@@ -166,6 +194,7 @@ class OrderIntegrationTest {
     @Test
     void restaurantCanCancelReadyOrder() throws Exception {
         UUID id = createOrder().id();
+        pay(id);
         update(owner, id, "ACCEPTED").andExpect(status().isOk());
         update(owner, id, "ACCEPTED").andExpect(status().isConflict());
         update(owner, id, "READY").andExpect(status().isOk());
@@ -175,6 +204,7 @@ class OrderIntegrationTest {
     @Test
     void adminFollowsSequenceAndCanCancelAfterPickup() throws Exception {
         UUID id = createOrder().id();
+        pay(id);
         User admin = account(UserRole.ADMIN);
         update(admin, id, "READY").andExpect(status().isConflict());
         update(admin, id, "ACCEPTED").andExpect(status().isOk());
@@ -204,6 +234,7 @@ class OrderIntegrationTest {
     @RepeatedTest(5)
     void acceptanceAndCustomerCancellationCannotBothWin() throws Exception {
         UUID id = createOrder().id();
+        pay(id);
         var start = new CyclicBarrier(2);
         try (var pool = Executors.newFixedThreadPool(2)) {
             var acceptance = pool.submit(() -> {
@@ -220,6 +251,77 @@ class OrderIntegrationTest {
                     .isEqualTo(accepted == 200 ? "ACCEPTED" : "CANCELLED");
             assertThat(db.queryForObject("select version from orders where id=?", Long.class, id)).isOne();
         }
+    }
+
+    @Test
+    void paymentEnablesButDoesNotPerformAcceptance() throws Exception {
+        UUID id = createOrder().id();
+        update(owner, id, "ACCEPTED").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("Payment required before acceptance"));
+        update(account(UserRole.ADMIN), id, "ACCEPTED").andExpect(status().isConflict());
+        pay(id);
+        assertThat(db.queryForObject("select status from orders where id=?", String.class, id)).isEqualTo("PLACED");
+        signed(event(id, "400")).andExpect(status().isOk());
+        signed(event(id, "400").replace(key, UUID.randomUUID().toString())).andExpect(status().isConflict());
+        signed(event(id, "399.99")).andExpect(status().isBadRequest());
+        update(owner, id, "ACCEPTED").andExpect(status().isOk());
+        pay(id);
+        assertThat(db.queryForObject("select count(*) from payments where order_id=? and amount=400 and event_id=?",
+                Long.class, id, key)).isOne();
+    }
+
+    @Test
+    void rejectsUnauthenticatedOrInvalidEventsWithoutRecordingPayment() throws Exception {
+        UUID id = createOrder().id();
+        String raw = event(id, "400.00");
+        long now = Instant.now().getEpochSecond();
+        webhook(raw, null).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.status").value(401));
+        webhook(raw.strip(), WebhookSignatureTest.signature(webhookSecret, now, raw)).andExpect(status().isUnauthorized());
+        webhook(raw, WebhookSignatureTest.signature(webhookSecret, now - 360, raw)).andExpect(status().isUnauthorized());
+        webhook("{", null).andExpect(status().isUnauthorized());
+        for (String invalid : List.of("{", "{}", raw + "{}", raw.replace("payment.succeeded", "payment.failed"),
+                raw.replace("order_id", "orderId"), raw.replace("400.00", "399.99"),
+                raw.replace("400.00", "400.01"), raw.replace("400.00", "399.99, \"amount\":400.00"))) {
+            signed(invalid).andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value(400));
+        }
+        signed(event(UUID.randomUUID(), "400.00")).andExpect(status().isNotFound());
+        update(owner, id, "ACCEPTED").andExpect(status().isConflict());
+        update(customer, id, "CANCELLED").andExpect(status().isOk());
+        signed(raw).andExpect(status().isConflict());
+        assertThat(db.queryForObject("select count(*) from payments where order_id=?", Long.class, id)).isZero();
+    }
+
+    @Test
+    void eventIdCannotPayAnotherOrder() throws Exception {
+        UUID id = createOrder().id();
+        pay(id);
+        var other = send(token, UUID.randomUUID().toString(), body).andExpect(status().isCreated())
+                .andReturn().getResponse();
+        UUID otherId = json.readValue(other.getContentAsByteArray(), OrderResponse.class).id();
+        signed(event(otherId, "400.00")).andExpect(status().isConflict());
+        update(owner, otherId, "ACCEPTED").andExpect(status().isConflict());
+    }
+
+    @Test
+    void concurrentWebhookRetriesRecordOnlyOnePayment() throws Exception {
+        UUID id = createOrder().id();
+        String raw = event(id, "400.00");
+        String signature = WebhookSignatureTest.signature(webhookSecret, Instant.now().getEpochSecond(), raw);
+        int clients = 6;
+        var start = new CyclicBarrier(clients);
+        try (var pool = Executors.newFixedThreadPool(clients)) {
+            List<Future<Integer>> results = new ArrayList<>();
+            for (int i = 0; i < clients; i++) {
+                results.add(pool.submit(() -> {
+                    start.await(10, TimeUnit.SECONDS);
+                    return webhook(raw, signature).andReturn().getResponse().getStatus();
+                }));
+            }
+            for (var result : results) {
+                assertThat(result.get(20, TimeUnit.SECONDS)).isEqualTo(200);
+            }
+        }
+        assertThat(db.queryForObject("select count(*) from payments where order_id=?", Long.class, id)).isOne();
     }
 
     private void verifyRows() {

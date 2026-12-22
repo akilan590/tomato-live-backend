@@ -1,6 +1,6 @@
 # Tomato Live
 
-Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login, an authenticated liveness check, order creation and order status updates.
+Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login, an authenticated liveness check, order creation, signed payment webhooks and order status updates.
 
 ## Build and run
 
@@ -19,6 +19,7 @@ $env:DB_PASSWORD = (Get-Credential -UserName $env:DB_USERNAME -Message 'PostgreS
 $key = New-Object byte[] 32
 [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($key)
 $env:JWT_SECRET = [Convert]::ToBase64String($key)
+$env:PAYMENT_WEBHOOK_SECRET = Read-Host 'Mock provider webhook secret' -MaskInput
 java -jar target/tomato-live-0.0.1-SNAPSHOT.jar --spring.profiles.active=dev
 ```
 
@@ -70,6 +71,40 @@ Send `POST /api/orders` with `Content-Type: application/json`, `Authorization: B
 
 Run [the order collection](postman/Orders.postman_collection.json) against a disposable development database. Set `restaurantId` to a restaurant already in the database and override `baseUrl` if needed. Run the requests in sequence to register, log in, create an order, retry it and check a conflicting request. Each run leaves one customer and one order with two items.
 
+## Verify a payment
+
+Set `PAYMENT_WEBHOOK_SECRET` on the server and in the provider's local test environment. Use the challenge-provided test value for evaluation only. Keep it separate from the JWT signing key. The input prompt above uses PowerShell 7. Do not commit or export a Postman environment containing secrets.
+
+The provider sends `POST /api/payments/webhook` with a JSON body and `X-Signature: t=<unix_seconds>,v1=<hex_digest>`. This route uses the provider signature and requires no bearer token.
+
+```json
+{
+  "id": "payment-event-123",
+  "type": "payment.succeeded",
+  "data": {
+    "order_id": "00000000-0000-0000-0000-000000000001",
+    "amount": 400.00
+  }
+}
+```
+
+1. Read up to 16 KiB of raw body bytes. Check that the timestamp is within five minutes of the server clock in either direction.
+2. Compute HMAC-SHA256 over the timestamp text, a period and the original bytes using the UTF-8 secret. Compare the decoded signature with `MessageDigest.isEqual`. Whitespace changes require a new signature.
+3. Parse the signed JSON and validate its fields. Lock the order row in a PostgreSQL transaction and compare the amount with the stored order total using BigDecimal.
+4. A matching event ID, order and amount returns success even if the order has advanced. For a new event, only PLACED orders are eligible. The event ID is the payment primary key. A unique order foreign key enforces one payment per order. PostgreSQL rejects competing inserts through these constraints.
+5. A payment row records success. The order remains PLACED until an authorized actor explicitly requests ACCEPTED. Cancellation remains possible under the existing rules. Refunds are outside this mock workflow.
+
+| HTTP | Result |
+| --- | --- |
+| 200 | `{"status":"processed"}` for initial success or an authenticated matching retry |
+| 400 | Malformed event, unsupported type or amount mismatch |
+| 401 | Missing, malformed, invalid or expired signature |
+| 404 | Order does not exist |
+| 409 | Ineligible order, different payment for a paid order or event ID reused for another order |
+| 413 | Body larger than 16 KiB |
+
+Retries must have a fresh signature if the original timestamp has expired. Keep the event ID unchanged.
+
 ## Update an order
 
 Send `POST /api/orders/{id}/status` with a bearer token, JSON content type and a named status. For example, the owning restaurant accepts a placed order with this body.
@@ -88,7 +123,7 @@ The forward sequence is `PLACED → ACCEPTED → READY → PICKED_UP → DELIVER
 | Admin | Advance any order one legal step or cancel any nonterminal order, including after pickup |
 
 1. The controller obtains the actor ID and role from the validated JWT. The service checks the current account role and compares the ID to the order's customer, restaurant or assigned rider. Request body identity fields have no effect.
-2. The service checks permission for the action. The order checks the current state, cancellation window and assignment requirement. Pickup and delivery require an assigned rider even for admins. This milestone does not create assignments or check payment.
+2. The service checks permission for the action and requires a verified payment before restaurant or admin acceptance. The order checks the current state, cancellation window and assignment requirement. Pickup and delivery require an assigned rider even for admins.
 3. Hibernate flushes the change inside the transaction. The `@Version` field makes each update conditional on the version read. If two requests read the same version, only one can update it. The losing request gets 409. A request arriving after commit is checked against the new state.
 4. Success returns 200 with the full order, including the updated timestamp. Hibernate sets order timestamps using the application clock so a stale write can be identified by its affected row count. Errors use the existing `status` and `message` JSON fields. Invalid UUIDs, missing or unknown statuses and numeric enum values return 400. Authentication failures return 401, role or ownership failures 403, and missing orders 404. Illegal transitions, repeated states, closed cancellation windows and concurrent write conflicts return 409.
 
@@ -98,13 +133,13 @@ The development profile adds the version column automatically. For an existing P
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS version bigint NOT NULL DEFAULT 0;
 ```
 
-Run [the status collection](postman/OrderStatus.postman_collection.json) with a local Postman environment containing `customerToken`, `restaurantToken` (raw JWTs without the Bearer prefix) and the matching `restaurantId`. Override `baseUrl` if needed. The collection creates a new order and ends by cancelling it. The integration suite supplies a test-only rider assignment and checks pickup, delivery, admin actions and conflicting updates.
+Run [the payment and status collection](postman/OrderStatus.postman_collection.json) with a local Postman environment containing `customerToken`, `restaurantToken` (raw JWTs without the Bearer prefix), the matching `restaurantId` and `PAYMENT_WEBHOOK_SECRET`. Override `baseUrl` if needed. Run the collection in order. It creates an order, checks unpaid acceptance and rejected events, signs a payment and retry, then accepts, prepares and cancels the order. The integration suite supplies a test-only rider assignment and checks pickup, delivery, admin actions and conflicting updates.
 
 ## Development database
 
 Use a dedicated development database. The `dev` profile in `application-dev.properties` enables Hibernate's `ddl-auto=update` to create missing tables and update the schema. The database itself must already exist and the database user needs schema creation privileges. Without this profile, automatic schema changes stay disabled. Use versioned migrations before deploying schema changes to production.
 
-To run repository, authentication and order integration tests, point the three database variables above to a disposable PostgreSQL database and set JWT_SECRET as shown above. Order tests commit fixtures for concurrent requests and remove them afterward. Schema changes persist. Without the flag, Maven runs only the standalone tests.
+To run all integration tests, point the three database variables above to a disposable PostgreSQL database and set `JWT_SECRET` and `PAYMENT_WEBHOOK_SECRET` as shown above. Order tests commit fixtures for concurrent requests and remove them afterward. Schema changes persist. Without the flag, Maven runs only the standalone tests.
 
 ```powershell
 $env:RUN_DB_TESTS = 'true'
@@ -114,7 +149,7 @@ Remove-Item Env:RUN_DB_TESTS
 
 ### Entities and repositories
 
-Each repository extends `JpaRepository<Entity, UUID>`. Spring Data provides save, find, delete and pagination operations without implementation classes.
+User, restaurant, rider and order repositories extend `JpaRepository<Entity, UUID>`. The payment repository uses the provider event ID as its string key and exposes only two existence checks and a conflict-safe insert.
 
 | Entity and table | Repository | Purpose |
 | --- | --- | --- |
@@ -123,6 +158,7 @@ Each repository extends `JpaRepository<Entity, UUID>`. Spring Data provides save
 | Rider · riders | RiderRepository | Stores capacity, availability and the latest location for one rider account. The name comes from the account. Riders start offline with no location. |
 | Order · orders | OrderRepository | Stores a customer's order at a restaurant. It starts in PLACED with no rider. The total uses BigDecimal and PostgreSQL numeric(12,2). |
 | OrderItem · order_items | Saved through Order | Stores each line's name, quantity, price and subtotal. A unique line number per order preserves item order for retries. |
+| Payment · payments | PaymentRepository | Stores only verified successful events, their order, amount and creation time. Failed attempts create no rows. |
 
 Rider and restaurant profiles use their account UUID as both primary key and foreign key. An order requires a customer and a restaurant. Its optional rider must reference an existing rider profile when present. Each can appear on many orders. References point in one direction, so accounts and profiles do not load collections of orders. Constructors check account roles. Foreign keys enforce existence, while direct SQL can bypass the Java role checks.
 

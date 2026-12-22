@@ -10,6 +10,7 @@ import com.tomato.live.entity.Restaurant;
 import com.tomato.live.entity.User;
 import com.tomato.live.entity.UserRole;
 import com.tomato.live.repository.OrderRepository;
+import com.tomato.live.repository.PaymentRepository;
 import com.tomato.live.repository.RestaurantRepository;
 import com.tomato.live.repository.UserRepository;
 import org.springframework.http.HttpStatus;
@@ -27,11 +28,14 @@ public class OrderService {
     private final UserRepository users;
     private final RestaurantRepository restaurants;
     private final OrderRepository orders;
+    private final PaymentRepository payments;
 
-    public OrderService(UserRepository users, RestaurantRepository restaurants, OrderRepository orders) {
+    public OrderService(UserRepository users, RestaurantRepository restaurants, OrderRepository orders,
+                        PaymentRepository payments) {
         this.users = users;
         this.restaurants = restaurants;
         this.orders = orders;
+        this.payments = payments;
     }
 
     public record Result(OrderResponse order, boolean created) {
@@ -79,6 +83,10 @@ public class OrderService {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found"));
         if (!canUpdate(order, actorId, role, next)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Not authorized to update this order");
+        }
+        if (order.getStatus() == OrderStatus.PLACED && next == OrderStatus.ACCEPTED
+                && !payments.existsByOrderId(orderId)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Payment required before acceptance");
         }
         if (!order.tryTransitionTo(next, role)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
