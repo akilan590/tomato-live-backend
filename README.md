@@ -1,6 +1,6 @@
 # Tomato Live
 
-Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The core persistence model is in place. The only application endpoint is a liveness check.
+Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login and an authenticated liveness check.
 
 ## Build and run
 
@@ -16,22 +16,33 @@ To run the application, use an existing PostgreSQL database and a user with acce
 $env:DB_URL = Read-Host 'PostgreSQL JDBC URL'
 $env:DB_USERNAME = Read-Host 'Database username'
 $env:DB_PASSWORD = (Get-Credential -UserName $env:DB_USERNAME -Message 'PostgreSQL password').GetNetworkCredential().Password
+$key = New-Object byte[] 32
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($key)
+$env:JWT_SECRET = [Convert]::ToBase64String($key)
 java -jar target/tomato-live-0.0.1-SNAPSHOT.jar --spring.profiles.active=dev
 ```
 
-Spring Security uses its default user named `user` and prints a temporary development password at startup. In a second terminal, run the following command and enter that password when prompted.
+The example generates a fresh development signing key. For a persistent environment, supply the same secret to every instance through a secret manager. Rotating it invalidates existing tokens. Never commit it. Use HTTPS outside local development.
 
-```powershell
-curl.exe -u user http://localhost:8080/api/health
-```
+## Authentication walkthrough
 
-Expect HTTP 200 and `{"status":"UP"}`. This checks HTTP responsiveness only. It does not probe PostgreSQL on each request. Stop the server with Ctrl+C.
+1. Send JSON to `POST /api/auth/register` with `name`, `email` and `password`. Omit `role`. Names allow 120 characters, emails 254, and passwords require at least 12 characters with a maximum of 72 UTF-8 bytes. The service lowercases the email and stores a salted BCrypt hash at cost 12. The database unique constraint also protects concurrent inserts. Success returns 201 with the public user fields. Invalid fields return 400 and duplicate emails return 409.
+2. Send `email` and `password` to `POST /api/auth/login`. BCrypt checks the submitted password against the stored hash. A failed login returns 401. Success returns a JSON object containing `token` and `user` with id, name, email and role. Only registration is restricted to customers.
+3. Send `Authorization: Bearer <token>` with `GET /api/health`. Expect 200 and `{"status":"UP"}`. This is an HTTP liveness check. It does not query the database.
+4. Spring's bearer filter passes the JWT to the authentication provider. Nimbus verifies its HS256 signature, issuer and timestamps. The service requires an unexpired token, a UUID subject and a recognized role. The converter turns the signed role into a Spring authority such as `ROLE_RIDER`. Controllers can read the ID via `@AuthenticationPrincipal Jwt jwt` and `jwt.getSubject()`. The role is available via `jwt.getClaimAsString("role")`.
+5. The filter runs before username/password authentication. The API uses explicit bearer headers without session cookies or form login, so CSRF protection is disabled. Missing or invalid credentials return 401. An authenticated user with the wrong role gets 403. Both use JSON with `status` and `message`.
+
+The reserved prefixes are `/api/customers/**`, `/api/restaurants/**`, `/api/riders/**` and `/api/admin/**`. Each requires its matching role. Other requests require authentication by default. Future handlers must also check ownership of individual resources. The token lifetime is one hour (`PT1H`). Role changes take effect when a new token is issued. Older tokens remain valid until expiry unless the signing key changes.
+
+### Postman
+
+Import [the collection](postman/TomatoLive.postman_collection.json) and run the entire collection in order against a disposable development database. Override `baseUrl` if the app runs elsewhere. Each run creates one random customer and keeps credentials and the token in run-local variables. It checks registration, login, authenticated health and denial of an admin path. The denied request is stopped by security before routing. No admin controller is needed. Stop the local server with Ctrl+C.
 
 ## Development database
 
 Use a dedicated development database. The `dev` profile in `application-dev.properties` enables Hibernate's `ddl-auto=update` to create missing tables and update the schema. The database itself must already exist and the database user needs schema creation privileges. Without this profile, automatic schema changes stay disabled. Use versioned migrations before deploying schema changes to production.
 
-To run the repository tests, set the three database variables above to point to a disposable PostgreSQL database. Tests roll back their rows, but schema changes persist. Without the flag, Maven skips these tests.
+To run repository and authentication integration tests, set the three database variables above to point to a disposable PostgreSQL database and set JWT_SECRET as shown above. Tests roll back their rows, but schema changes persist. Without the flag, Maven runs only the standalone tests.
 
 ```powershell
 $env:RUN_DB_TESTS = 'true'
@@ -68,7 +79,7 @@ Rider and restaurant profiles use their account UUID as both primary key and for
 - `src/main/resources/application.properties` reads database settings from the environment, disables automatic schema changes and keeps JPA sessions out of response rendering.
 - `TomatoLiveApplication.java` starts Spring Boot and scans the packages under `com.tomato.live`.
 - `controller/HealthController.java` serves the health response. `HealthControllerTest.java` uses standalone MockMvc to test the route and JSON in isolation.
-- `entity` contains persistent models and enums. `repository` contains database interfaces. Empty packages reserve space for configuration (`config`), use cases (`service`), API payloads (`dto`), error handling (`exception`) and access controls (`security`).
+- `entity` contains persistent models and enums. `repository` contains database interfaces. The authentication code separates configuration (`config`), use cases (`service`), API payloads (`dto`), error handling (`exception`) and JWT handling (`security`).
 - `.gitignore` excludes build output, IDE settings, local environment files and common secret files.
 
 ## Dependencies
@@ -78,5 +89,7 @@ Rider and restaurant profiles use their account UUID as both primary key and for
 | Spring Web | Spring MVC routes, JSON serialization and embedded Tomcat |
 | Spring Data JPA | Hibernate persistence and repository support |
 | PostgreSQL JDBC driver | Runtime connection between Java and PostgreSQL |
-| Spring Security | Default request protection until custom authentication is added |
+| Spring Security | BCrypt, stateless authentication and role checks |
+| OAuth2 Resource Server | Bearer token filter and Nimbus JWT encoding and verification |
+| Validation | Checks incoming request fields before running the service |
 | Spring Boot Test | JUnit and MockMvc for automated tests, excluded from the runtime JAR |
