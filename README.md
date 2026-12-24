@@ -1,6 +1,6 @@
 # Tomato Live
 
-Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login, rider management, an authenticated liveness check, order creation, signed payment webhooks and order status updates.
+Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login, rider management, latest rider locations, an authenticated liveness check, order creation, signed payment webhooks and order status updates.
 
 ## Build and run
 
@@ -33,7 +33,7 @@ The example generates a fresh development signing key. For a persistent environm
 4. Spring's bearer filter passes the JWT to the authentication provider. Nimbus verifies its HS256 signature, issuer and timestamps. The service requires an unexpired token, a UUID subject and a recognized role. The converter turns the signed role into a Spring authority such as `ROLE_RIDER`. Controllers can read the ID via `@AuthenticationPrincipal Jwt jwt` and `jwt.getSubject()`. The role is available via `jwt.getClaimAsString("role")`.
 5. The filter runs before username/password authentication. The API uses explicit bearer headers without session cookies or form login, so CSRF protection is disabled. Missing or invalid credentials return 401. An authenticated user with the wrong role gets 403. Both use JSON with `status` and `message`.
 
-The reserved prefixes are `/api/customers/**`, `/api/restaurants/**`, `/api/riders/**` and `/api/admin/**`. Each requires its matching role except for the two admin rider routes below. Other requests require authentication by default. The token lifetime is one hour (`PT1H`). Rider management checks the current account role as well as the signed role.
+The reserved prefixes are `/api/customers/**`, `/api/restaurants/**`, `/api/riders/**` and `/api/admin/**`. Each requires its matching role except for the admin permissions documented below. Other requests require authentication by default. The token lifetime is one hour (`PT1H`). Rider management checks the current account role as well as the signed role.
 
 ### Postman
 
@@ -71,6 +71,41 @@ ALTER TABLE riders
     ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT current_timestamp,
     ALTER COLUMN capacity SET DEFAULT 2,
     ADD CONSTRAINT riders_active_availability CHECK (active OR NOT available);
+```
+
+## Latest rider location
+
+Use a bearer token for both routes. Send `POST /api/riders/me/location` as an active RIDER with a JSON body containing only the coordinates. Latitude must be between -90 and 90 and longitude between -180 and 180, inclusive.
+
+```json
+{"latitude":13.0827,"longitude":80.2707}
+```
+
+Use `GET /api/riders/{id}/location` with the rider UUID to read the latest ping. A rider can read only their own location. An ADMIN can read any rider's location. Both routes return 200 with the same response shape.
+
+```json
+{
+  "riderId": "00000000-0000-0000-0000-000000000001",
+  "latitude": 13.0827,
+  "longitude": 80.2707,
+  "updatedAt": "2026-12-24T18:00:00Z",
+  "online": true
+}
+```
+
+The service derives the rider ID from the JWT, locks the profile for the active check and writes the coordinates with the server's UTC timestamp in one transaction. PostgreSQL inserts the first ping and updates that row on each later ping, including when the coordinates stay the same. The rider profile and its legacy location columns are unchanged.
+
+The response computes `online` from the last ping. At exactly 60 seconds it becomes false. The last coordinates stay readable. No timer writes to the database. Availability remains the rider's separate preference. A profile with no ping returns 404. Invalid input returns 400, missing authentication 401, forbidden access 403 and inactive rider updates 409.
+
+The dev profile creates the table automatically. For externally managed schemas apply the following SQL before startup.
+
+```sql
+CREATE TABLE IF NOT EXISTS rider_locations (
+    rider_id uuid PRIMARY KEY REFERENCES riders(id),
+    latitude double precision NOT NULL CHECK (latitude BETWEEN -90 AND 90),
+    longitude double precision NOT NULL CHECK (longitude BETWEEN -180 AND 180),
+    updated_at timestamptz NOT NULL
+);
 ```
 
 ## Create an order
@@ -190,6 +225,7 @@ User, restaurant, rider and order repositories extend `JpaRepository<Entity, UUI
 | User · users | UserRepository | Stores accounts with a unique normalized email, password hash, creation time and role. The caller must supply an already hashed password. |
 | Restaurant · restaurants | RestaurantRepository | Stores the business name, fixed coordinates and creation time for one restaurant account. |
 | Rider · riders | RiderRepository | Stores the vehicle, active status, availability preference, capacity and timestamps. The name and email come from the account. |
+| RiderLocation · rider_locations | RiderLocationRepository | One latest ping per rider. The rider UUID is both primary key and foreign key. |
 | Order · orders | OrderRepository | Stores a customer's order at a restaurant. It starts in PLACED with no rider. The total uses BigDecimal and PostgreSQL numeric(12,2). |
 | OrderItem · order_items | Saved through Order | Stores each line's name, quantity, price and subtotal. A unique line number per order preserves item order for retries. |
 | Payment · payments | PaymentRepository | Stores only verified successful events, their order, amount and creation time. Failed attempts create no rows. |

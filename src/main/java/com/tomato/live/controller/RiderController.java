@@ -1,8 +1,11 @@
 package com.tomato.live.controller;
 
 import com.tomato.live.dto.RegisterRiderRequest;
+import com.tomato.live.dto.RiderLocationResponse;
 import com.tomato.live.dto.RiderResponse;
 import com.tomato.live.dto.UpdateAvailabilityRequest;
+import com.tomato.live.dto.UpdateLocationRequest;
+import com.tomato.live.entity.UserRole;
 import com.tomato.live.service.RiderService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -48,5 +51,17 @@ public class RiderController {
     public RiderResponse updateAvailability(@AuthenticationPrincipal Jwt jwt,
                                             @RequestBody UpdateAvailabilityRequest request) {
         return riders.updateAvailability(UUID.fromString(jwt.getSubject()), request.available());
+    }
+
+    @PostMapping("/me/location")
+    public RiderLocationResponse updateLocation(@AuthenticationPrincipal Jwt jwt,
+                                                @Valid @RequestBody UpdateLocationRequest request) {
+        return riders.updateLocation(UUID.fromString(jwt.getSubject()), request);
+    }
+
+    @GetMapping("/{id}/location")
+    public RiderLocationResponse location(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        UserRole role = UserRole.valueOf(jwt.getClaimAsString("role"));
+        return riders.location(UUID.fromString(jwt.getSubject()), role, id);
     }
 }

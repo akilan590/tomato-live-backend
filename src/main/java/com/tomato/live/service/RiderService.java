@@ -1,10 +1,14 @@
 package com.tomato.live.service;
 
 import com.tomato.live.dto.RegisterRiderRequest;
+import com.tomato.live.dto.RiderLocationResponse;
 import com.tomato.live.dto.RiderResponse;
+import com.tomato.live.dto.UpdateLocationRequest;
 import com.tomato.live.entity.Rider;
+import com.tomato.live.entity.RiderLocation;
 import com.tomato.live.entity.User;
 import com.tomato.live.entity.UserRole;
+import com.tomato.live.repository.RiderLocationRepository;
 import com.tomato.live.repository.RiderRepository;
 import com.tomato.live.repository.UserRepository;
 import org.springframework.http.HttpStatus;
@@ -12,16 +16,21 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 
 @Service
 public class RiderService {
     private final RiderRepository riders;
+    private final RiderLocationRepository locations;
     private final UserRepository users;
     private final AuthService auth;
 
-    public RiderService(RiderRepository riders, UserRepository users, AuthService auth) {
+    public RiderService(RiderRepository riders, UserRepository users, AuthService auth,
+                        RiderLocationRepository locations) {
         this.riders = riders;
+        this.locations = locations;
         this.users = users;
         this.auth = auth;
     }
@@ -57,6 +66,35 @@ public class RiderService {
         rider.setAvailable(available);
         riders.flush();
         return RiderResponse.from(rider);
+    }
+
+    @Transactional
+    public RiderLocationResponse updateLocation(UUID riderId, UpdateLocationRequest request) {
+        Rider rider = riders.findForUpdateById(riderId).orElseThrow(this::notFound);
+        checkRiderRole(rider);
+        if (!rider.isActive()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Inactive riders cannot update their location");
+        }
+
+        Instant updatedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        locations.saveLatest(riderId, request.latitude(), request.longitude(), updatedAt);
+        return RiderLocationResponse.at(riderId, request.latitude(), request.longitude(), updatedAt, Instant.now());
+    }
+
+    @Transactional(readOnly = true)
+    public RiderLocationResponse location(UUID actorId, UserRole role, UUID riderId) {
+        if (role == UserRole.ADMIN) {
+            requireAdmin(actorId);
+        } else if (role == UserRole.RIDER && actorId.equals(riderId)) {
+            checkRiderRole(riders.findById(actorId).orElseThrow(this::notFound));
+        } else {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Cannot access another rider's location");
+        }
+
+        RiderLocation latest = locations.findById(riderId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Rider location not found"));
+        return RiderLocationResponse.at(latest.getId(), latest.getLatitude(), latest.getLongitude(),
+                latest.getUpdatedAt(), Instant.now());
     }
 
     private void requireAdmin(UUID adminId) {

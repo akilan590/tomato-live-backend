@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tomato.live.dto.LoginRequest;
 import com.tomato.live.dto.LoginResponse;
 import com.tomato.live.dto.RegisterRiderRequest;
+import com.tomato.live.dto.RiderLocationResponse;
 import com.tomato.live.dto.RiderResponse;
 import com.tomato.live.entity.Rider;
 import com.tomato.live.entity.User;
@@ -66,6 +67,106 @@ class RiderIntegrationTest {
 
     private String bearer(User user) {
         return "Bearer " + tokens.issue(user);
+    }
+
+    private User riderAccount() {
+        User user = account(UserRole.RIDER);
+        riders.saveAndFlush(new Rider(user, 2));
+        return user;
+    }
+
+    private ResultActions ping(User rider, String body) throws Exception {
+        return mvc.perform(post("/api/riders/me/location").header("Authorization", bearer(rider))
+                .contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
+    private ResultActions location(String authorization, UUID riderId) throws Exception {
+        return mvc.perform(get("/api/riders/{id}/location", riderId).header("Authorization", authorization));
+    }
+
+    @Test
+    void storesOnlyLatestCoordinatesAndLeavesProfileUnchanged() throws Exception {
+        User rider = riderAccount();
+        UUID id = rider.getId();
+        var before = riders.findById(id).orElseThrow().getUpdatedAt();
+        location(bearer(rider), id).andExpect(status().isNotFound());
+        var first = ping(rider, "{\"latitude\":13.0827,\"longitude\":80.2707}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.riderId").value(id.toString()))
+                .andExpect(jsonPath("$.online").value(true)).andReturn().getResponse();
+        var latest = ping(rider, "{\"latitude\":-90,\"longitude\":180}")
+                .andExpect(status().isOk()).andReturn().getResponse();
+        var previous = json.readValue(first.getContentAsByteArray(), RiderLocationResponse.class);
+        var current = json.readValue(latest.getContentAsByteArray(), RiderLocationResponse.class);
+        assertThat(current.updatedAt()).isAfter(previous.updatedAt());
+        entityManager.clear();
+        location(bearer(rider), id).andExpect(status().isOk())
+                .andExpect(jsonPath("$.latitude").value(-90.0)).andExpect(jsonPath("$.longitude").value(180.0))
+                .andExpect(content().json(latest.getContentAsString()));
+        location(admin, id).andExpect(status().isOk()).andExpect(content().json(latest.getContentAsString()));
+        assertThat(db.queryForObject("select count(*) from rider_locations where rider_id=?", Long.class, id)).isOne();
+        Rider profile = riders.findById(id).orElseThrow();
+        assertThat(profile.getUpdatedAt()).isEqualTo(before);
+        assertThat(profile.getLatitude()).isNull();
+        assertThat(profile.getLongitude()).isNull();
+        assertThat(profile.getLastLocationUpdate()).isNull();
+        assertThat(profile.isAvailable()).isFalse();
+    }
+
+    @Test
+    void staleLocationStaysReadableAndStationaryPingRestoresOnlineStatus() throws Exception {
+        User rider = riderAccount();
+        UUID id = rider.getId();
+        String coordinates = "{\"latitude\":90,\"longitude\":-180}";
+        ping(rider, coordinates).andExpect(status().isOk());
+        db.update("update rider_locations set updated_at=clock_timestamp() - interval '61 seconds' where rider_id=?", id);
+        location(admin, id).andExpect(status().isOk()).andExpect(jsonPath("$.online").value(false))
+                .andExpect(jsonPath("$.latitude").value(90.0));
+        ping(rider, coordinates).andExpect(status().isOk()).andExpect(jsonPath("$.online").value(true));
+        entityManager.clear();
+        location(bearer(rider), id).andExpect(jsonPath("$.online").value(true));
+    }
+
+    @Test
+    void rejectsInvalidCoordinatesAndUntrustedIdentity() throws Exception {
+        User rider = riderAccount();
+        for (String invalid : List.of("{}", "{\"latitude\":1}", "{\"latitude\":null,\"longitude\":0}",
+                "{\"latitude\":90.01,\"longitude\":0}", "{\"latitude\":-91,\"longitude\":0}",
+                "{\"latitude\":0,\"longitude\":180.01}", "{\"latitude\":0,\"longitude\":-181}",
+                "{\"latitude\":0,\"longitude\":0,\"riderId\":\"" + UUID.randomUUID() + "\"}")) {
+            ping(rider, invalid).andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value(400));
+        }
+        location(admin, rider.getId()).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void restrictsLocationAccessToTheOwnerAndReadOnlyAdmins() throws Exception {
+        User rider = riderAccount();
+        UUID id = rider.getId();
+        String coordinates = "{\"latitude\":0,\"longitude\":0}";
+        mvc.perform(post("/api/riders/me/location").contentType(MediaType.APPLICATION_JSON).content(coordinates))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/riders/{id}/location", id)).andExpect(status().isUnauthorized());
+        ping(rider, coordinates).andExpect(status().isOk());
+        mvc.perform(post("/api/riders/me/location").header("Authorization", admin)
+                .contentType(MediaType.APPLICATION_JSON).content(coordinates)).andExpect(status().isForbidden());
+        for (UserRole role : List.of(UserRole.CUSTOMER, UserRole.RESTAURANT)) {
+            User actor = account(role);
+            ping(actor, coordinates).andExpect(status().isForbidden());
+            location(bearer(actor), id).andExpect(status().isForbidden());
+        }
+        location(bearer(riderAccount()), id).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.status").value(403));
+    }
+
+    @Test
+    void inactiveRiderCannotOverwriteLastLocation() throws Exception {
+        User rider = riderAccount();
+        ping(rider, "{\"latitude\":10,\"longitude\":20}").andExpect(status().isOk());
+        db.update("update riders set active=false where id=?", rider.getId());
+        entityManager.clear();
+        ping(rider, "{\"latitude\":50,\"longitude\":60}").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409));
+        location(admin, rider.getId()).andExpect(jsonPath("$.latitude").value(10.0));
     }
 
     private ResultActions register(String address, Integer capacity) throws Exception {
