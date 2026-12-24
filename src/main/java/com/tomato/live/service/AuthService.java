@@ -15,6 +15,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -33,18 +34,22 @@ public class AuthService {
     }
 
     public UserResponse register(RegisterRequest request) {
-        checkPasswordLength(request.password());
-        String email = request.email().toLowerCase(Locale.ROOT);
+        return UserResponse.from(createAccount(request.name(), request.email(), request.password(), UserRole.CUSTOMER));
+    }
+
+    User createAccount(String name, String rawEmail, String password, UserRole role) {
+        checkPasswordLength(password);
+        String email = rawEmail.strip().toLowerCase(Locale.ROOT);
         if (users.existsByEmail(email)) {
             throw duplicateEmail();
         }
 
-        User user = new User(request.name().strip(), email, passwords.encode(request.password()), UserRole.CUSTOMER);
+        User user = new User(name.strip(), email, passwords.encode(password), role);
         try {
-            return UserResponse.from(users.saveAndFlush(user));
+            return users.saveAndFlush(user);
         } catch (DataIntegrityViolationException ex) {
-            // Another registration can insert the same email after our first check.
-            if (users.existsByEmail(email)) {
+            // PostgreSQL reports a unique violation if a concurrent registration won the race.
+            if (ex.getMostSpecificCause() instanceof SQLException sql && "23505".equals(sql.getSQLState())) {
                 throw duplicateEmail();
             }
             throw ex;

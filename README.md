@@ -1,6 +1,6 @@
 # Tomato Live
 
-Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login, an authenticated liveness check, order creation, signed payment webhooks and order status updates.
+Java 21 and Spring Boot 3.5.16 backend for order dispatch and live tracking. The current API supports customer registration, login, rider management, an authenticated liveness check, order creation, signed payment webhooks and order status updates.
 
 ## Build and run
 
@@ -33,11 +33,45 @@ The example generates a fresh development signing key. For a persistent environm
 4. Spring's bearer filter passes the JWT to the authentication provider. Nimbus verifies its HS256 signature, issuer and timestamps. The service requires an unexpired token, a UUID subject and a recognized role. The converter turns the signed role into a Spring authority such as `ROLE_RIDER`. Controllers can read the ID via `@AuthenticationPrincipal Jwt jwt` and `jwt.getSubject()`. The role is available via `jwt.getClaimAsString("role")`.
 5. The filter runs before username/password authentication. The API uses explicit bearer headers without session cookies or form login, so CSRF protection is disabled. Missing or invalid credentials return 401. An authenticated user with the wrong role gets 403. Both use JSON with `status` and `message`.
 
-The reserved prefixes are `/api/customers/**`, `/api/restaurants/**`, `/api/riders/**` and `/api/admin/**`. Each requires its matching role. Other requests require authentication by default. Future handlers must also check ownership of individual resources. The token lifetime is one hour (`PT1H`). Role changes take effect when a new token is issued. Older tokens remain valid until expiry unless the signing key changes.
+The reserved prefixes are `/api/customers/**`, `/api/restaurants/**`, `/api/riders/**` and `/api/admin/**`. Each requires its matching role except for the two admin rider routes below. Other requests require authentication by default. The token lifetime is one hour (`PT1H`). Rider management checks the current account role as well as the signed role.
 
 ### Postman
 
 Import [the collection](postman/TomatoLive.postman_collection.json) and run the entire collection in order against a disposable development database. Override `baseUrl` if the app runs elsewhere. Each run creates one random customer and keeps credentials and the token in run-local variables. It checks registration, login, authenticated health and denial of an admin path. The denied request is stopped by security before routing. No admin controller is needed. Stop the local server with Ctrl+C.
+
+## Manage riders
+
+Use a bearer token for each request. Admin access requires an existing ADMIN account. Public registration remains customer-only.
+
+| Method and path | Role | Result |
+| --- | --- | --- |
+| `POST /api/riders` | ADMIN | 201 with the new account and rider profile |
+| `GET /api/riders/me` | RIDER | 200 with the signed-in rider's profile |
+| `GET /api/riders/{id}` | ADMIN | 200 with the requested rider's profile |
+| `PATCH /api/riders/me/availability` | RIDER | 200 with the updated profile |
+
+For registration, submit `name`, `email`, `password`, `vehicleType` and optionally a positive integer `capacity`. Password rules match customer registration. Vehicle types accept up to 40 characters, starting with a letter and allowing letters, digits, spaces, underscores and hyphens. The service creates the RIDER login and profile in a single transaction. The existing email must be unique across all roles. The shared primary key permits only one profile per account.
+
+New profiles start active, unavailable and with capacity 2 unless the admin specifies a capacity. Riders sign in through `POST /api/auth/login`. Both self-service routes derive the account ID from the JWT. To change availability send exactly one boolean field.
+
+```json
+{"available":true}
+```
+
+The update locks the rider row while checking active status. Invalid fields return 400, missing authentication 401, wrong roles 403, missing profiles 404, and duplicate emails or attempts to enable inactive riders 409. The response includes a public user summary, vehicle type, availability, active status, capacity and timestamps.
+
+The `available` flag records the rider's choice. Existing location and OFFLINE fields are unchanged. These APIs do not write location pings. For existing rows the new columns default to active, unavailable, vehicle type UNSPECIFIED and timestamps at schema upgrade. The dev profile creates missing columns. For managed schemas apply the equivalent changes before startup.
+
+```sql
+ALTER TABLE riders
+    ADD COLUMN IF NOT EXISTS vehicle_type varchar(40) NOT NULL DEFAULT 'UNSPECIFIED',
+    ADD COLUMN IF NOT EXISTS available boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS active boolean NOT NULL DEFAULT true,
+    ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT current_timestamp,
+    ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT current_timestamp,
+    ALTER COLUMN capacity SET DEFAULT 2,
+    ADD CONSTRAINT riders_active_availability CHECK (active OR NOT available);
+```
 
 ## Create an order
 
@@ -155,7 +189,7 @@ User, restaurant, rider and order repositories extend `JpaRepository<Entity, UUI
 | --- | --- | --- |
 | User · users | UserRepository | Stores accounts with a unique normalized email, password hash, creation time and role. The caller must supply an already hashed password. |
 | Restaurant · restaurants | RestaurantRepository | Stores the business name, fixed coordinates and creation time for one restaurant account. |
-| Rider · riders | RiderRepository | Stores capacity, availability and the latest location for one rider account. The name comes from the account. Riders start offline with no location. |
+| Rider · riders | RiderRepository | Stores the vehicle, active status, availability preference, capacity and timestamps. The name and email come from the account. |
 | Order · orders | OrderRepository | Stores a customer's order at a restaurant. It starts in PLACED with no rider. The total uses BigDecimal and PostgreSQL numeric(12,2). |
 | OrderItem · order_items | Saved through Order | Stores each line's name, quantity, price and subtotal. A unique line number per order preserves item order for retries. |
 | Payment · payments | PaymentRepository | Stores only verified successful events, their order, amount and creation time. Failed attempts create no rows. |

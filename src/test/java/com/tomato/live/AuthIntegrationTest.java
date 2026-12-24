@@ -105,7 +105,7 @@ class AuthIntegrationTest {
 
     @RestController
     static class RoleProbe {
-        @GetMapping({"/api/customers/probe", "/api/restaurants/probe", "/api/riders/probe", "/api/admin/probe"})
+        @GetMapping({"/api/customers/probe", "/api/restaurants/probe", "/api/riders/me/probe", "/api/admin/probe"})
         String identity(@AuthenticationPrincipal Jwt jwt) {
             return jwt.getSubject();
         }
@@ -117,7 +117,7 @@ class AuthIntegrationTest {
         User user = users.saveAndFlush(new User("Alex", email, encoder.encode(password), role));
         String token = tokens.issue(user);
         var paths = Map.of(UserRole.CUSTOMER, "customers", UserRole.RESTAURANT, "restaurants",
-                UserRole.RIDER, "riders", UserRole.ADMIN, "admin");
+                UserRole.RIDER, "riders/me", UserRole.ADMIN, "admin");
         for (var entry : paths.entrySet()) {
             var response = mvc.perform(get("/api/" + entry.getValue() + "/probe")
                     .header("Authorization", "Bearer " + token));
