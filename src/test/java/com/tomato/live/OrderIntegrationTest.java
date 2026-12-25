@@ -4,12 +4,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tomato.live.dto.OrderResponse;
 import com.tomato.live.entity.Restaurant;
 import com.tomato.live.entity.Rider;
+import com.tomato.live.entity.RiderOffer;
 import com.tomato.live.entity.User;
 import com.tomato.live.entity.UserRole;
 import com.tomato.live.repository.RestaurantRepository;
+import com.tomato.live.repository.RiderLocationRepository;
+import com.tomato.live.repository.RiderOfferRepository;
 import com.tomato.live.repository.RiderRepository;
 import com.tomato.live.repository.UserRepository;
 import com.tomato.live.security.JwtService;
+import com.tomato.live.service.DispatchWorker;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
@@ -21,7 +25,9 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.autoconfigure.web.servlet.MockMvcPrint;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -38,6 +44,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.reset;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -50,6 +60,9 @@ class OrderIntegrationTest {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired RiderRepository riders;
+    @Autowired RiderLocationRepository locations;
+    @Autowired DispatchWorker worker;
+    @MockitoSpyBean RiderOfferRepository offers;
     @Autowired JwtService tokens;
     @Autowired UserRepository users;
     @Autowired RestaurantRepository restaurants;
@@ -88,6 +101,11 @@ class OrderIntegrationTest {
     @AfterEach
     void cleanup() {
         transaction.executeWithoutResult(status -> {
+            db.update("delete from rider_offers where order_id in (select id from orders where restaurant_id=?)", owner.getId());
+            db.update("delete from dispatch_jobs where order_id in (select id from orders where restaurant_id=?)", owner.getId());
+            for (UUID id : accounts) {
+                db.update("delete from rider_locations where rider_id=?", id);
+            }
             db.update("delete from payments where order_id in (select id from orders where restaurant_id=?)", owner.getId());
             db.update("delete from order_items where order_id in (select id from orders where restaurant_id=?)", owner.getId());
             db.update("delete from orders where restaurant_id=?", owner.getId());
@@ -136,6 +154,105 @@ class OrderIntegrationTest {
                 .header("Authorization", "Bearer " + tokens.issue(actor))
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsBytes(java.util.Map.of("status", next))));
+    }
+
+    private UUID readyOrder() throws Exception {
+        UUID id = createOrder().id();
+        pay(id);
+        update(owner, id, "ACCEPTED").andExpect(status().isOk());
+        update(owner, id, "READY").andExpect(status().isOk());
+        return id;
+    }
+
+    private UUID candidate(double latitude, boolean available, int secondsAgo) {
+        return transaction.execute(tx -> {
+            User user = account(UserRole.RIDER);
+            Rider rider = new Rider(user, 2);
+            rider.setAvailable(available);
+            riders.saveAndFlush(rider);
+            locations.saveLatest(user.getId(), latitude, 80.27, Instant.now().minusSeconds(secondsAgo));
+            return user.getId();
+        });
+    }
+
+    private void assertJob(UUID id, String status, int attempts, int offers) {
+        assertThat(db.queryForObject("select status from dispatch_jobs where order_id=?", String.class, id))
+                .isEqualTo(status);
+        assertThat(db.queryForObject("select attempts from dispatch_jobs where order_id=?", Integer.class, id))
+                .isEqualTo(attempts);
+        assertThat(db.queryForObject("select count(*) from rider_offers where order_id=?", Integer.class, id))
+                .isEqualTo(offers);
+    }
+
+    @Test
+    void onlyReadyCreatesOneJob() throws Exception {
+        UUID id = createOrder().id();
+        pay(id);
+        update(owner, id, "ACCEPTED").andExpect(status().isOk());
+        assertThat(db.queryForObject("select count(*) from dispatch_jobs where order_id=?", Integer.class, id)).isZero();
+        update(owner, id, "READY").andExpect(status().isOk());
+        update(owner, id, "READY").andExpect(status().isConflict());
+        assertJob(id, "PENDING", 0, 0);
+        assertThatThrownBy(() -> db.update("""
+                insert into dispatch_jobs (id,order_id,status,attempts,next_attempt_at,created_at,updated_at)
+                values (?,?,'PENDING',0,now(),now(),now())
+                """, UUID.randomUUID(), id)).isInstanceOf(DuplicateKeyException.class);
+    }
+
+    @Test
+    void workerOffersNearestEligibleRiderWithoutAssigning() throws Exception {
+        candidate(13.0801, false, 0);
+        candidate(13.0802, true, 90);
+        candidate(13.10, true, 0);
+        UUID nearest = candidate(13.081, true, 0);
+        UUID id = readyOrder();
+        assertJob(id, "PENDING", 0, 0);
+        worker.poll();
+        worker.poll();
+        assertJob(id, "COMPLETED", 1, 1);
+        assertThat(db.queryForObject("""
+                select rider_id from rider_offers where order_id=? and status='PENDING'
+                and expires_at-created_at=interval '30 seconds'
+                """, UUID.class, id)).isEqualTo(nearest);
+        assertThat(db.queryForObject("select status from orders where id=? and rider_id is null", String.class, id))
+                .isEqualTo("READY");
+    }
+
+    @Test
+    void outsideRadiusRetriesThenStopsWithoutOffer() throws Exception {
+        candidate(14.08, true, 0);
+        UUID id = readyOrder();
+        worker.poll();
+        worker.poll();
+        assertJob(id, "PENDING", 1, 0);
+        for (int i = 2; i <= 5; i++) {
+            db.update("update dispatch_jobs set next_attempt_at=now() - interval '1 second' where order_id=?", id);
+            worker.poll();
+        }
+        assertJob(id, "FAILED", 5, 0);
+    }
+
+    @Test
+    void cancelledOrderIsSkipped() throws Exception {
+        candidate(13.081, true, 0);
+        UUID id = readyOrder();
+        update(owner, id, "CANCELLED").andExpect(status().isOk());
+        worker.poll();
+        assertJob(id, "COMPLETED", 1, 0);
+    }
+
+    @Test
+    void failedOfferRollsBackAndCanBeRetried() throws Exception {
+        candidate(13.081, true, 0);
+        UUID id = readyOrder();
+        doThrow(new IllegalStateException("Temporary test failure"))
+                .when(offers).save(any(RiderOffer.class));
+        worker.poll();
+        reset(offers);
+        assertJob(id, "PENDING", 1, 0);
+        db.update("update dispatch_jobs set next_attempt_at=now() - interval '1 second' where order_id=?", id);
+        worker.poll();
+        assertJob(id, "COMPLETED", 2, 1);
     }
 
     private User assignTestRider(UUID orderId) {

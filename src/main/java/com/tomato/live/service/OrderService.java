@@ -3,12 +3,14 @@ package com.tomato.live.service;
 import com.tomato.live.dto.CreateOrderRequest;
 import com.tomato.live.dto.OrderItemRequest;
 import com.tomato.live.dto.OrderResponse;
+import com.tomato.live.entity.DispatchJob;
 import com.tomato.live.entity.Order;
 import com.tomato.live.entity.OrderItem;
 import com.tomato.live.entity.OrderStatus;
 import com.tomato.live.entity.Restaurant;
 import com.tomato.live.entity.User;
 import com.tomato.live.entity.UserRole;
+import com.tomato.live.repository.DispatchJobRepository;
 import com.tomato.live.repository.OrderRepository;
 import com.tomato.live.repository.PaymentRepository;
 import com.tomato.live.repository.RestaurantRepository;
@@ -29,13 +31,15 @@ public class OrderService {
     private final RestaurantRepository restaurants;
     private final OrderRepository orders;
     private final PaymentRepository payments;
+    private final DispatchJobRepository dispatchJobs;
 
     public OrderService(UserRepository users, RestaurantRepository restaurants, OrderRepository orders,
-                        PaymentRepository payments) {
+                        PaymentRepository payments, DispatchJobRepository dispatchJobs) {
         this.users = users;
         this.restaurants = restaurants;
         this.orders = orders;
         this.payments = payments;
+        this.dispatchJobs = dispatchJobs;
     }
 
     public record Result(OrderResponse order, boolean created) {
@@ -94,6 +98,9 @@ public class OrderService {
         }
         // Check the version and populate updatedAt before mapping the response.
         orders.flush();
+        if (next == OrderStatus.READY) {
+            dispatchJobs.save(new DispatchJob(order));
+        }
         return OrderResponse.from(order);
     }
 

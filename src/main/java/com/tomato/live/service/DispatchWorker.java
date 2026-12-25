@@ -1,0 +1,98 @@
+package com.tomato.live.service;
+
+import com.tomato.live.entity.DispatchJob;
+import com.tomato.live.entity.Order;
+import com.tomato.live.entity.OrderStatus;
+import com.tomato.live.entity.Restaurant;
+import com.tomato.live.entity.RiderLocation;
+import com.tomato.live.entity.RiderOffer;
+import com.tomato.live.repository.DispatchJobRepository;
+import com.tomato.live.repository.RiderLocationRepository;
+import com.tomato.live.repository.RiderOfferRepository;
+import com.tomato.live.repository.RiderRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.Instant;
+import java.util.UUID;
+
+@Component
+public class DispatchWorker {
+    private static final Logger log = LoggerFactory.getLogger(DispatchWorker.class);
+    private final DispatchJobRepository jobs;
+    private final RiderLocationRepository locations;
+    private final RiderRepository riders;
+    private final RiderService riderService;
+    private final RiderOfferRepository offers;
+    private final TransactionTemplate transaction;
+    private final double radiusKm;
+
+    public DispatchWorker(DispatchJobRepository jobs, RiderLocationRepository locations,
+                          RiderRepository riders, RiderService riderService, RiderOfferRepository offers,
+                          TransactionTemplate transaction, @Value("${app.dispatch.radius-km}") double radiusKm) {
+        if (!Double.isFinite(radiusKm) || radiusKm <= 0) {
+            throw new IllegalArgumentException("Dispatch radius must be positive and finite");
+        }
+        this.jobs = jobs;
+        this.locations = locations;
+        this.riders = riders;
+        this.riderService = riderService;
+        this.offers = offers;
+        this.transaction = transaction;
+        this.radiusKm = radiusKm;
+    }
+
+    @Scheduled(fixedDelayString = "${app.dispatch.poll-ms}", initialDelayString = "${app.dispatch.initial-delay-ms:0}")
+    public void poll() {
+        for (UUID id : jobs.findDueIds(Instant.now())) {
+            try {
+                transaction.executeWithoutResult(tx -> jobs.lockDueJob(id, Instant.now()).ifPresent(this::process));
+            } catch (RuntimeException ex) {
+                log.error("Dispatch job {} rolled back", id, ex);
+                recordFailure(id);
+            }
+        }
+    }
+
+    private void process(DispatchJob job) {
+        job.start();
+        Order order = job.getOrder();
+        if (order.getStatus() != OrderStatus.READY || order.getRider() != null) {
+            job.complete();
+            log.info("Skipping order {} because it no longer needs dispatch", order.getId());
+            return;
+        }
+
+        Restaurant restaurant = order.getRestaurant();
+        var candidates = locations.findNearby(restaurant.getLatitude(), restaurant.getLongitude(),
+                radiusKm, RiderLocation.onlineCutoff(Instant.now()));
+        for (UUID riderId : candidates) {
+            if (riderService.isEligibleForDispatch(riderId)) {
+                offers.save(new RiderOffer(order, riders.getReferenceById(riderId)));
+                job.complete();
+                log.info("Creating offer for order {} and rider {}", order.getId(), riderId);
+                return;
+            }
+        }
+        job.retry();
+        log.info("No eligible rider for order {} on attempt {}. Job {}",
+                order.getId(), job.getAttempts(), job.getStatus());
+    }
+
+    private void recordFailure(UUID id) {
+        // The failed transaction rolled back the attempt counter along with any offer.
+        try {
+            transaction.executeWithoutResult(tx -> jobs.lockDueJob(id, Instant.now()).ifPresent(job -> {
+                job.start();
+                job.retry();
+                log.warn("Dispatch job {} is {} after {} attempts", id, job.getStatus(), job.getAttempts());
+            }));
+        } catch (RuntimeException ex) {
+            log.error("Could not record failure for job {}. A later poll can retry it", id, ex);
+        }
+    }
+}

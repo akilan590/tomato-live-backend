@@ -212,6 +212,42 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS version bigint NOT NULL DEFAULT 0;
 
 Run [the payment and status collection](postman/OrderStatus.postman_collection.json) with a local Postman environment containing `customerToken`, `restaurantToken` (raw JWTs without the Bearer prefix), the matching `restaurantId` and `PAYMENT_WEBHOOK_SECRET`. Override `baseUrl` if needed. Run the collection in order. It creates an order, checks unpaid acceptance and rejected events, signs a payment and retry, then accepts, prepares and cancels the order. The integration suite supplies a test-only rider assignment and checks pickup, delivery, admin actions and conflicting updates.
 
+## Asynchronous dispatch
+
+When the status API moves an order to READY, the same transaction inserts one PENDING row into `dispatch_jobs`. A unique order ID prevents duplicate jobs. A failed insert rolls back the status update. The HTTP request does no rider search.
+
+Spring schedules a poll on startup and waits `DISPATCH_POLL_MS` (default 1000 ms) after each poll. The worker reads up to 20 due IDs, then processes each in its own transaction. PostgreSQL locks the job and order using `FOR UPDATE SKIP LOCKED`. Locked rows wait until a later poll. PROCESSING is local to the transaction, so a crash before commit rolls it back. An order that is no longer READY or already has a rider finishes the job without an offer.
+
+PostgreSQL filters active, available riders with recent locations and orders them by Haversine distance from the restaurant, breaking ties by UUID. Set `DISPATCH_RADIUS_KM` to a positive radius in kilometres (default 5). The worker rechecks each candidate through `RiderService.isEligibleForDispatch` until one qualifies. It saves a PENDING offer expiring 30 seconds after creation and marks the job COMPLETED in one commit. The order stays READY with no assigned rider.
+
+No eligible rider or a processing error triggers a five-second delay between attempts. The fifth unsuccessful attempt marks the job FAILED. A failed processing transaction rolls back before a new transaction records the retry. If the database is unreachable, the pending row remains available after recovery. Integration tests postpone automatic polling and call the worker directly against disposable PostgreSQL data.
+
+Offers do not reserve capacity. Multiple orders can offer to the same rider. Acceptance, atomic assignment, expiry processing and reassignment are future work. A pending offer can therefore remain PENDING after its expiry timestamp.
+
+The dev profile creates the tables. For a separately managed PostgreSQL schema, apply these definitions before starting the worker.
+
+```sql
+CREATE TABLE dispatch_jobs (
+    id uuid PRIMARY KEY,
+    order_id uuid NOT NULL UNIQUE REFERENCES orders(id),
+    status varchar(255) NOT NULL CHECK (status IN ('PENDING','PROCESSING','COMPLETED','FAILED')),
+    attempts integer NOT NULL,
+    next_attempt_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL
+);
+CREATE INDEX idx_dispatch_due ON dispatch_jobs(status, next_attempt_at);
+CREATE TABLE rider_offers (
+    id uuid PRIMARY KEY,
+    order_id uuid NOT NULL REFERENCES orders(id),
+    rider_id uuid NOT NULL REFERENCES riders(id),
+    status varchar(255) NOT NULL CHECK (status IN ('PENDING','ACCEPTED','REJECTED','EXPIRED')),
+    created_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX idx_offers_rider_status ON rider_offers(rider_id, status);
+```
+
 ## Development database
 
 Use a dedicated development database. The `dev` profile in `application-dev.properties` enables Hibernate's `ddl-auto=update` to create missing tables and update the schema. The database itself must already exist and the database user needs schema creation privileges. Without this profile, automatic schema changes stay disabled. Use versioned migrations before deploying schema changes to production.

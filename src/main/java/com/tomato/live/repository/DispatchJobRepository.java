@@ -1,0 +1,26 @@
+package com.tomato.live.repository;
+
+import com.tomato.live.entity.DispatchJob;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+public interface DispatchJobRepository extends JpaRepository<DispatchJob, UUID> {
+    @Query(value = """
+            select id from dispatch_jobs
+            where status = 'PENDING' and next_attempt_at <= :now
+            order by next_attempt_at, id limit 20
+            """, nativeQuery = true)
+    List<UUID> findDueIds(Instant now);
+
+    @Query(value = """
+            select j.* from dispatch_jobs j join orders o on o.id = j.order_id
+            where j.id = :id and j.status = 'PENDING' and j.next_attempt_at <= :now
+            for update of j, o skip locked
+            """, nativeQuery = true)
+    Optional<DispatchJob> lockDueJob(UUID id, Instant now);
+}
