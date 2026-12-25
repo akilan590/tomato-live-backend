@@ -2,7 +2,6 @@ package com.tomato.live.service;
 
 import com.tomato.live.entity.DispatchJob;
 import com.tomato.live.entity.Order;
-import com.tomato.live.entity.OrderStatus;
 import com.tomato.live.entity.Restaurant;
 import com.tomato.live.entity.RiderLocation;
 import com.tomato.live.entity.RiderOffer;
@@ -28,12 +27,14 @@ public class DispatchWorker {
     private final RiderRepository riders;
     private final RiderService riderService;
     private final RiderOfferRepository offers;
+    private final RiderOfferService offerService;
     private final TransactionTemplate transaction;
     private final double radiusKm;
 
     public DispatchWorker(DispatchJobRepository jobs, RiderLocationRepository locations,
                           RiderRepository riders, RiderService riderService, RiderOfferRepository offers,
-                          TransactionTemplate transaction, @Value("${app.dispatch.radius-km}") double radiusKm) {
+                          RiderOfferService offerService, TransactionTemplate transaction,
+                          @Value("${app.dispatch.radius-km}") double radiusKm) {
         if (!Double.isFinite(radiusKm) || radiusKm <= 0) {
             throw new IllegalArgumentException("Dispatch radius must be positive and finite");
         }
@@ -42,12 +43,20 @@ public class DispatchWorker {
         this.riders = riders;
         this.riderService = riderService;
         this.offers = offers;
+        this.offerService = offerService;
         this.transaction = transaction;
         this.radiusKm = radiusKm;
     }
 
     @Scheduled(fixedDelayString = "${app.dispatch.poll-ms}", initialDelayString = "${app.dispatch.initial-delay-ms:0}")
     public void poll() {
+        for (UUID offerId : offers.findExpiredIds()) {
+            try {
+                offerService.expire(offerId);
+            } catch (RuntimeException ex) {
+                log.error("Could not expire offer {}", offerId, ex);
+            }
+        }
         for (UUID id : jobs.findDueIds(Instant.now())) {
             try {
                 transaction.executeWithoutResult(tx -> jobs.lockDueJob(id, Instant.now()).ifPresent(this::process));
@@ -61,17 +70,18 @@ public class DispatchWorker {
     private void process(DispatchJob job) {
         job.start();
         Order order = job.getOrder();
-        if (order.getStatus() != OrderStatus.READY || order.getRider() != null) {
+        if (!order.awaitingRider() || offers.existsByOrderIdAndStatus(order.getId(), RiderOffer.Status.PENDING)) {
             job.complete();
             log.info("Skipping order {} because it no longer needs dispatch", order.getId());
             return;
         }
 
         Restaurant restaurant = order.getRestaurant();
+        var previous = offers.previousRiders(order.getId());
         var candidates = locations.findNearby(restaurant.getLatitude(), restaurant.getLongitude(),
                 radiusKm, RiderLocation.onlineCutoff(Instant.now()));
         for (UUID riderId : candidates) {
-            if (riderService.isEligibleForDispatch(riderId)) {
+            if (!previous.contains(riderId) && riderService.isEligibleForDispatch(riderId)) {
                 offers.save(new RiderOffer(order, riders.getReferenceById(riderId)));
                 job.complete();
                 log.info("Creating offer for order {} and rider {}", order.getId(), riderId);

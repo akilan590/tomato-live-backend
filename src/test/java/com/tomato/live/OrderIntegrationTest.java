@@ -48,6 +48,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -253,6 +254,172 @@ class OrderIntegrationTest {
         db.update("update dispatch_jobs set next_attempt_at=now() - interval '1 second' where order_id=?", id);
         worker.poll();
         assertJob(id, "COMPLETED", 2, 1);
+    }
+
+    private String riderToken(UUID rider) {
+        return "Bearer " + tokens.issue(users.findById(rider).orElseThrow());
+    }
+
+    private UUID pendingOffer(UUID order, UUID rider) {
+        return db.queryForObject("select id from rider_offers where order_id=? and rider_id=? and status='PENDING'",
+                UUID.class, order, rider);
+    }
+
+    private ResultActions decide(UUID rider, UUID offer, String action) throws Exception {
+        return mvc.perform(post("/api/riders/me/offers/{id}/{action}", offer, action)
+                .header("Authorization", riderToken(rider)));
+    }
+
+    @Test
+    void onlyOwnerCanListAndAcceptLiveOfferOnce() throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        UUID other = candidate(13.09, true, 0);
+        UUID order = readyOrder();
+        worker.poll();
+        UUID offer = pendingOffer(order, rider);
+        mvc.perform(get("/api/riders/me/offers").header("Authorization", riderToken(rider)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.offers[0].offer_id").value(offer.toString()))
+                .andExpect(jsonPath("$.offers[0].order_id").value(order.toString()))
+                .andExpect(jsonPath("$.offers[0].expires_at").exists());
+        mvc.perform(get("/api/riders/me/offers").header("Authorization", riderToken(other)))
+                .andExpect(jsonPath("$.offers").isEmpty());
+        mvc.perform(post("/api/riders/me/offers/{id}/accept", offer)).andExpect(status().isUnauthorized());
+        decide(customer.getId(), offer, "accept").andExpect(status().isForbidden());
+        decide(other, offer, "accept").andExpect(status().isForbidden());
+        decide(other, offer, "reject").andExpect(status().isForbidden());
+        decide(rider, offer, "accept").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("ACCEPTED"));
+        decide(rider, offer, "accept").andExpect(status().isConflict());
+        decide(rider, offer, "reject").andExpect(status().isConflict());
+        assertThat(db.queryForObject("select rider_id from orders where id=? and status='READY'", UUID.class, order))
+                .isEqualTo(rider);
+        assertThat(db.queryForObject("select status from rider_offers where id=?", String.class, offer)).isEqualTo("ACCEPTED");
+    }
+
+    @Test
+    void rejectedAndExpiredOffersMoveToNewRiders() throws Exception {
+        UUID first = candidate(13.081, true, 0);
+        UUID second = candidate(13.082, true, 0);
+        UUID third = candidate(13.083, true, 0);
+        UUID order = readyOrder();
+        worker.poll();
+        UUID offer = pendingOffer(order, first);
+        decide(first, offer, "reject").andExpect(status().isOk());
+        decide(first, offer, "reject").andExpect(status().isConflict());
+        assertJob(order, "PENDING", 0, 1);
+        worker.poll();
+        UUID expired = pendingOffer(order, second);
+        db.update("update rider_offers set expires_at=clock_timestamp()-interval '1 second' where id=?", expired);
+        mvc.perform(get("/api/riders/me/offers").header("Authorization", riderToken(second)))
+                .andExpect(jsonPath("$.offers").isEmpty());
+        decide(second, expired, "accept").andExpect(status().isConflict());
+        decide(second, expired, "reject").andExpect(status().isConflict());
+        worker.poll();
+        assertThat(db.queryForObject("select status from rider_offers where id=?", String.class, offer)).isEqualTo("REJECTED");
+        assertThat(db.queryForObject("select status from rider_offers where id=?", String.class, expired)).isEqualTo("EXPIRED");
+        decide(third, pendingOffer(order, third), "reject").andExpect(status().isOk());
+        worker.poll();
+        assertJob(order, "PENDING", 1, 3);
+    }
+
+    @Test
+    void lateAcceptanceCannotBeatConcurrentExpiry() throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        UUID next = candidate(13.082, true, 0);
+        UUID order = readyOrder();
+        worker.poll();
+        UUID expired = pendingOffer(order, rider);
+        db.update("update rider_offers set expires_at=clock_timestamp() where id=?", expired);
+        var start = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var acceptance = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return decide(rider, expired, "accept").andReturn().getResponse().getStatus();
+            });
+            var expiry = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                worker.poll();
+                return null;
+            });
+            assertThat(acceptance.get(15, TimeUnit.SECONDS)).isEqualTo(409);
+            expiry.get(15, TimeUnit.SECONDS);
+        }
+        worker.poll();
+        assertThat(pendingOffer(order, next)).isNotNull();
+        assertThat(db.queryForObject("select status from rider_offers where id=?", String.class, expired)).isEqualTo("EXPIRED");
+        assertThat(db.queryForObject("select rider_id from orders where id=?", UUID.class, order)).isNull();
+    }
+
+    private void race(UUID first, UUID firstOffer, UUID second, UUID secondOffer) throws Exception {
+        var start = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return decide(first, firstOffer, "accept").andReturn().getResponse().getStatus();
+            });
+            var b = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return decide(second, secondOffer, "accept").andReturn().getResponse().getStatus();
+            });
+            assertThat(List.of(a.get(15, TimeUnit.SECONDS), b.get(15, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 409);
+        }
+    }
+
+    @RepeatedTest(3)
+    void competingRidersCannotBothAcceptOneOrder() throws Exception {
+        UUID a = candidate(13.081, true, 0);
+        UUID b = candidate(13.09, true, 0);
+        UUID order = readyOrder();
+        worker.poll();
+        UUID secondOffer = UUID.randomUUID();
+        db.update("""
+                insert into rider_offers(id,order_id,rider_id,status,created_at,expires_at)
+                values (?,?,?,'PENDING',now(),now()+interval '30 seconds')
+                """, secondOffer, order, b);
+        race(a, pendingOffer(order, a), b, secondOffer);
+        UUID winner = db.queryForObject("select rider_id from rider_offers where order_id=? and status='ACCEPTED'",
+                UUID.class, order);
+        assertThat(db.queryForObject("select rider_id from orders where id=?", UUID.class, order)).isEqualTo(winner);
+    }
+
+    @RepeatedTest(3)
+    void simultaneousAcceptancesRespectLastSlot() throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        db.update("update riders set capacity=1 where id=?", rider);
+        UUID first = readyOrder();
+        var response = send(token, UUID.randomUUID().toString(), body).andExpect(status().isCreated()).andReturn();
+        UUID second = json.readValue(response.getResponse().getContentAsByteArray(), OrderResponse.class).id();
+        signed(event(second, "400").replace(key, UUID.randomUUID().toString())).andExpect(status().isOk());
+        update(owner, second, "ACCEPTED").andExpect(status().isOk());
+        update(owner, second, "READY").andExpect(status().isOk());
+        worker.poll();
+        race(rider, pendingOffer(first, rider), rider, pendingOffer(second, rider));
+        assertThat(db.queryForObject("select count(*) from orders where rider_id=?", Integer.class, rider)).isOne();
+        assertThat(db.queryForObject("select count(*) from rider_offers where rider_id=? and status='ACCEPTED'",
+                Integer.class, rider)).isOne();
+    }
+
+    @Test
+    void simultaneousDuplicateRequestsAssignOnlyOnce() throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        UUID order = readyOrder();
+        worker.poll();
+        UUID offer = pendingOffer(order, rider);
+        race(rider, offer, rider, offer);
+        assertThat(db.queryForObject("select count(*) from orders where rider_id=?", Integer.class, rider)).isOne();
+    }
+
+    @Test
+    void rechecksRiderAndOrderAtAcceptance() throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        UUID order = readyOrder();
+        worker.poll();
+        UUID offer = pendingOffer(order, rider);
+        db.update("update riders set available=false where id=?", rider);
+        decide(rider, offer, "accept").andExpect(status().isConflict());
+        db.update("update riders set available=true where id=?", rider);
+        update(owner, order, "CANCELLED").andExpect(status().isOk());
+        decide(rider, offer, "accept").andExpect(status().isConflict());
     }
 
     private User assignTestRider(UUID orderId) {

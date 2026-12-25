@@ -27,7 +27,7 @@ public class PaymentService {
         }
 
         PaymentEvent.Data data = event.data();
-        Order order = orders.findForPaymentById(data.orderId())
+        Order order = orders.findForUpdateById(data.orderId())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found"));
         if (order.getTotal().compareTo(data.amount()) != 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Payment amount does not match order total");

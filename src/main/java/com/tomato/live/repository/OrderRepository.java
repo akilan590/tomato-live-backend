@@ -16,5 +16,5 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
     Optional<Order> findByCustomerIdAndIdempotencyKey(UUID customerId, String idempotencyKey);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    Optional<Order> findForPaymentById(UUID id);
+    Optional<Order> findForUpdateById(UUID id);
 }

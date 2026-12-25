@@ -124,6 +124,17 @@ public class Order {
         return rider;
     }
 
+    public boolean awaitingRider() {
+        return status == OrderStatus.READY && rider == null;
+    }
+
+    public void assignRider(Rider rider) {
+        if (!awaitingRider()) {
+            throw new IllegalStateException("Order is not awaiting a rider");
+        }
+        this.rider = rider;
+    }
+
     public OrderStatus getStatus() {
         return status;
     }

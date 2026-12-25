@@ -58,6 +58,12 @@ public class DispatchJob {
         status = Status.COMPLETED;
     }
 
+    public void requeue() {
+        status = Status.PENDING;
+        attempts = 0;
+        nextAttemptAt = Instant.now();
+    }
+
     public void retry() {
         status = attempts >= 5 ? Status.FAILED : Status.PENDING;
         nextAttemptAt = Instant.now().plusSeconds(5);

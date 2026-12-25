@@ -10,6 +10,8 @@ import java.util.Optional;
 import java.util.UUID;
 
 public interface DispatchJobRepository extends JpaRepository<DispatchJob, UUID> {
+    Optional<DispatchJob> findByOrderId(UUID orderId);
+
     @Query(value = """
             select id from dispatch_jobs
             where status = 'PENDING' and next_attempt_at <= :now

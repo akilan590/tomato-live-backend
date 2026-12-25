@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS rider_locations (
 
 PostgreSQL counts orders for that rider excluding DELIVERED and CANCELLED. With capacity 2, one READY order and one DELIVERED order leave one slot. A second active order fills the last slot. Going offline or reaching capacity leaves the rider's availability preference unchanged.
 
-This read-only check does not reserve a slot. Future dispatch code must enforce capacity in the same transaction as assignment, for example by locking the rider row and checking capacity again before writing the assignment.
+This read-only check does not reserve a slot. Acceptance locks the rider row and checks eligibility again in the same transaction as assignment.
 
 ## Create an order
 
@@ -222,7 +222,21 @@ PostgreSQL filters active, available riders with recent locations and orders the
 
 No eligible rider or a processing error triggers a five-second delay between attempts. The fifth unsuccessful attempt marks the job FAILED. A failed processing transaction rolls back before a new transaction records the retry. If the database is unreachable, the pending row remains available after recovery. Integration tests postpone automatic polling and call the worker directly against disposable PostgreSQL data.
 
-Offers do not reserve capacity. Multiple orders can offer to the same rider. Acceptance, atomic assignment, expiry processing and reassignment are future work. A pending offer can therefore remain PENDING after its expiry timestamp.
+### Rider offer decisions
+
+Use the signed-in rider's bearer token. The server gets the rider UUID from the JWT and checks the current account role.
+
+| Method and route | Result |
+| --- | --- |
+| `GET /api/riders/me/offers` | Returns an `offers` array of live pending offers with `offer_id`, `order_id` and `expires_at`, earliest expiry first |
+| `POST /api/riders/me/offers/{offerId}/accept` | Returns 200 with `{"status":"ACCEPTED"}` and assigns the order. The order stays READY until pickup. |
+| `POST /api/riders/me/offers/{offerId}/reject` | Returns 200 with `{"status":"REJECTED"}` and requeues an eligible order |
+
+Neither POST requires a body. Missing credentials return 401, a wrong role or another rider's offer returns 403, an unknown offer returns 404 and a conflicting decision returns 409.
+
+Acceptance locks the order first and then the rider. The service checks that the order is still READY and unassigned, then rechecks active status, availability, location freshness and the assigned nonterminal order count. PostgreSQL only changes a pending offer if its deadline is still ahead of the database clock. The offer decision, assignment and closure of competing offers commit together. Concurrent requests for the same rider wait for the rider lock before counting active assignments. All assignment paths must follow this locking protocol.
+
+Each dispatch poll first checks up to 100 overdue offers. Expiry locks the order and conditionally changes a still-pending offer to EXPIRED. A rejected or expired offer reopens the existing job when the order still needs a rider and has no other pending offer. The worker excludes all riders already offered that order. Each new search gets up to five unsuccessful attempts with five seconds between attempts. A failed search leaves the order unassigned. Expired offers disappear from the API immediately, even if the poll has not run yet.
 
 The dev profile creates the tables. For a separately managed PostgreSQL schema, apply these definitions before starting the worker.
 
@@ -246,6 +260,8 @@ CREATE TABLE rider_offers (
     expires_at timestamptz NOT NULL
 );
 CREATE INDEX idx_offers_rider_status ON rider_offers(rider_id, status);
+CREATE INDEX idx_offers_order ON rider_offers(order_id);
+CREATE INDEX idx_offers_expiry ON rider_offers(status, expires_at);
 ```
 
 ## Development database

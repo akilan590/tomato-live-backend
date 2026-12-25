@@ -178,11 +178,13 @@ class RiderIntegrationTest {
         var first = ping(rider, "{\"latitude\":13.0827,\"longitude\":80.2707}")
                 .andExpect(status().isOk()).andExpect(jsonPath("$.riderId").value(id.toString()))
                 .andExpect(jsonPath("$.online").value(true)).andReturn().getResponse();
+        var previous = json.readValue(first.getContentAsByteArray(), RiderLocationResponse.class);
+        Instant earlierPing = previous.updatedAt().minusSeconds(5);
+        db.update("update rider_locations set updated_at=? where rider_id=?", Timestamp.from(earlierPing), id);
         var latest = ping(rider, "{\"latitude\":-90,\"longitude\":180}")
                 .andExpect(status().isOk()).andReturn().getResponse();
-        var previous = json.readValue(first.getContentAsByteArray(), RiderLocationResponse.class);
         var current = json.readValue(latest.getContentAsByteArray(), RiderLocationResponse.class);
-        assertThat(current.updatedAt()).isAfter(previous.updatedAt());
+        assertThat(current.updatedAt()).isAfter(earlierPing);
         entityManager.clear();
         location(bearer(rider), id).andExpect(status().isOk())
                 .andExpect(jsonPath("$.latitude").value(-90.0)).andExpect(jsonPath("$.longitude").value(180.0))

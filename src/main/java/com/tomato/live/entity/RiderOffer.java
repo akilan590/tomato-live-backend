@@ -7,7 +7,11 @@ import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 
 @Entity
-@Table(name = "rider_offers", indexes = @Index(name = "idx_offers_rider_status", columnList = "rider_id, status"))
+@Table(name = "rider_offers", indexes = {
+        @Index(name = "idx_offers_rider_status", columnList = "rider_id, status"),
+        @Index(name = "idx_offers_order", columnList = "order_id"),
+        @Index(name = "idx_offers_expiry", columnList = "status, expires_at")
+})
 public class RiderOffer {
     public enum Status { PENDING, ACCEPTED, REJECTED, EXPIRED }
 
@@ -30,8 +34,24 @@ public class RiderOffer {
     @Column(nullable = false, updatable = false)
     private Instant createdAt;
 
-    @Column(nullable = false)
+    @Column(name = "expires_at", nullable = false)
     private Instant expiresAt;
+
+    public UUID getId() {
+        return id;
+    }
+
+    public UUID getOrderId() {
+        return order.getId();
+    }
+
+    public UUID getRiderId() {
+        return rider.getId();
+    }
+
+    public Instant getExpiresAt() {
+        return expiresAt;
+    }
 
     protected RiderOffer() {
     }
