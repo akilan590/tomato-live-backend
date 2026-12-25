@@ -17,6 +17,10 @@ import java.util.UUID;
 @Table(name = "rider_locations")
 @Check(constraints = "latitude between -90 and 90 and longitude between -180 and 180")
 public class RiderLocation {
+    public static Instant onlineCutoff(Instant now) {
+        return now.minusSeconds(60);
+    }
+
     @Id
     @Column(name = "rider_id")
     private UUID id;

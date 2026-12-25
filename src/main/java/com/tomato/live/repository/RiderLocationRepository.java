@@ -12,6 +12,8 @@ import java.util.UUID;
 public interface RiderLocationRepository extends Repository<RiderLocation, UUID> {
     Optional<RiderLocation> findById(UUID riderId);
 
+    boolean existsByIdAndUpdatedAtAfter(UUID riderId, Instant cutoff);
+
     @Modifying
     @Query(value = """
             insert into rider_locations (rider_id, latitude, longitude, updated_at)

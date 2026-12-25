@@ -7,12 +7,16 @@ import com.tomato.live.dto.LoginResponse;
 import com.tomato.live.dto.RegisterRiderRequest;
 import com.tomato.live.dto.RiderLocationResponse;
 import com.tomato.live.dto.RiderResponse;
+import com.tomato.live.entity.OrderStatus;
+import com.tomato.live.entity.Restaurant;
 import com.tomato.live.entity.Rider;
 import com.tomato.live.entity.User;
 import com.tomato.live.entity.UserRole;
+import com.tomato.live.repository.RestaurantRepository;
 import com.tomato.live.repository.RiderRepository;
 import com.tomato.live.repository.UserRepository;
 import com.tomato.live.security.JwtService;
+import com.tomato.live.service.RiderService;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,6 +34,9 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -49,6 +56,8 @@ class RiderIntegrationTest {
     @Autowired JwtService tokens;
     @Autowired UserRepository users;
     @Autowired RiderRepository riders;
+    @Autowired RiderService riderService;
+    @Autowired RestaurantRepository restaurants;
     @Autowired EntityManager entityManager;
     @Autowired JdbcTemplate db;
 
@@ -73,6 +82,82 @@ class RiderIntegrationTest {
         User user = account(UserRole.RIDER);
         riders.saveAndFlush(new Rider(user, 2));
         return user;
+    }
+
+    private User onlineAvailableRider(int capacity) throws Exception {
+        User user = account(UserRole.RIDER);
+        riders.saveAndFlush(new Rider(user, capacity));
+        availability(bearer(user), "{\"available\":true}").andExpect(status().isOk());
+        ping(user, "{\"latitude\":13.08,\"longitude\":80.27}").andExpect(status().isOk());
+        return user;
+    }
+
+    private void seedOrders(UUID riderId, OrderStatus... statuses) {
+        User customer = account(UserRole.CUSTOMER);
+        User owner = account(UserRole.RESTAURANT);
+        restaurants.saveAndFlush(new Restaurant(owner, "Kitchen", 13.08, 80.27));
+        for (OrderStatus status : statuses) {
+            db.update("""
+                    insert into orders (id, customer_id, restaurant_id, rider_id, status, total,
+                                        idempotency_key, version, created_at, updated_at)
+                    values (?, ?, ?, ?, ?, 100, ?, 0, now(), now())
+                    """, UUID.randomUUID(), customer.getId(), owner.getId(), riderId, status.name(),
+                    UUID.randomUUID().toString());
+        }
+    }
+
+    @Test
+    void eligibleUntilRiderOptsOut() throws Exception {
+        User rider = onlineAvailableRider(2);
+        assertThat(riderService.isEligibleForDispatch(rider.getId())).isTrue();
+        availability(bearer(rider), "{\"available\":false}").andExpect(status().isOk());
+        assertThat(riderService.isEligibleForDispatch(rider.getId())).isFalse();
+    }
+
+    @Test
+    void missingRiderOrMissingLocationIsIneligible() throws Exception {
+        assertThat(riderService.isEligibleForDispatch(UUID.randomUUID())).isFalse();
+        User rider = riderAccount();
+        availability(bearer(rider), "{\"available\":true}").andExpect(status().isOk());
+        assertThat(riderService.isEligibleForDispatch(rider.getId())).isFalse();
+    }
+
+    @Test
+    void staleLocationBlocksEligibilityUntilNextPing() throws Exception {
+        User rider = onlineAvailableRider(2);
+        Instant lastPing = Instant.now().minusSeconds(60).truncatedTo(ChronoUnit.MICROS);
+        db.update("update rider_locations set updated_at=? where rider_id=?", Timestamp.from(lastPing), rider.getId());
+        assertThat(riderService.isEligibleForDispatch(rider.getId())).isFalse();
+        ping(rider, "{\"latitude\":13.08,\"longitude\":80.27}").andExpect(status().isOk());
+        assertThat(riderService.isEligibleForDispatch(rider.getId())).isTrue();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OrderStatus.class, names = {"DELIVERED", "CANCELLED"})
+    void terminalOrdersDoNotUseCapacity(OrderStatus terminal) throws Exception {
+        UUID id = onlineAvailableRider(1).getId();
+        seedOrders(id, terminal, terminal);
+        assertThat(riderService.isEligibleForDispatch(id)).isTrue();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OrderStatus.class, names = {"DELIVERED", "CANCELLED"}, mode = EnumSource.Mode.EXCLUDE)
+    void eachNonterminalOrderUsesOneSlot(OrderStatus active) throws Exception {
+        UUID id = onlineAvailableRider(2).getId();
+        seedOrders(id, active, OrderStatus.CANCELLED, OrderStatus.DELIVERED);
+        seedOrders(riderAccount().getId(), OrderStatus.READY);
+        assertThat(riderService.isEligibleForDispatch(id)).isTrue();
+        seedOrders(id, active);
+        assertThat(riderService.isEligibleForDispatch(id)).isFalse();
+    }
+
+    @Test
+    void respectsCustomCapacityAndOverCapacity() throws Exception {
+        UUID id = onlineAvailableRider(1).getId();
+        seedOrders(id, OrderStatus.READY);
+        assertThat(riderService.isEligibleForDispatch(id)).isFalse();
+        seedOrders(id, OrderStatus.PICKED_UP);
+        assertThat(riderService.isEligibleForDispatch(id)).isFalse();
     }
 
     private ResultActions ping(User rider, String body) throws Exception {
@@ -287,8 +372,10 @@ class RiderIntegrationTest {
     void inactiveRiderCannotBecomeAvailable() throws Exception {
         User user = account(UserRole.RIDER);
         riders.saveAndFlush(new Rider(user, 2));
+        ping(user, "{\"latitude\":13.08,\"longitude\":80.27}").andExpect(status().isOk());
         db.update("update riders set active=false where id=?", user.getId());
         entityManager.clear();
+        assertThat(riderService.isEligibleForDispatch(user.getId())).isFalse();
         availability(bearer(user), "{\"available\":true}").andExpect(status().isConflict())
                 .andExpect(jsonPath("$.status").value(409));
         assertThat(riders.findById(user.getId()).orElseThrow().isAvailable()).isFalse();

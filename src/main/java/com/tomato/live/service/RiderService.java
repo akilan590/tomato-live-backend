@@ -4,10 +4,12 @@ import com.tomato.live.dto.RegisterRiderRequest;
 import com.tomato.live.dto.RiderLocationResponse;
 import com.tomato.live.dto.RiderResponse;
 import com.tomato.live.dto.UpdateLocationRequest;
+import com.tomato.live.entity.OrderStatus;
 import com.tomato.live.entity.Rider;
 import com.tomato.live.entity.RiderLocation;
 import com.tomato.live.entity.User;
 import com.tomato.live.entity.UserRole;
+import com.tomato.live.repository.OrderRepository;
 import com.tomato.live.repository.RiderLocationRepository;
 import com.tomato.live.repository.RiderRepository;
 import com.tomato.live.repository.UserRepository;
@@ -18,19 +20,22 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.UUID;
 
 @Service
 public class RiderService {
     private final RiderRepository riders;
     private final RiderLocationRepository locations;
+    private final OrderRepository orders;
     private final UserRepository users;
     private final AuthService auth;
 
     public RiderService(RiderRepository riders, UserRepository users, AuthService auth,
-                        RiderLocationRepository locations) {
+                        RiderLocationRepository locations, OrderRepository orders) {
         this.riders = riders;
         this.locations = locations;
+        this.orders = orders;
         this.users = users;
         this.auth = auth;
     }
@@ -66,6 +71,23 @@ public class RiderService {
         rider.setAvailable(available);
         riders.flush();
         return RiderResponse.from(rider);
+    }
+
+    // This check does not reserve capacity. Assignment must recheck it atomically.
+    @Transactional(readOnly = true)
+    public boolean isEligibleForDispatch(UUID riderId) {
+        Rider rider = riders.findById(riderId).orElse(null);
+        if (rider == null || !rider.isActive() || !rider.isAvailable()) {
+            return false;
+        }
+        Instant cutoff = RiderLocation.onlineCutoff(Instant.now());
+        return locations.existsByIdAndUpdatedAtAfter(riderId, cutoff) && hasRemainingCapacity(rider);
+    }
+
+    private boolean hasRemainingCapacity(Rider rider) {
+        long activeOrders = orders.countByRiderIdAndStatusNotIn(rider.getId(),
+                List.of(OrderStatus.DELIVERED, OrderStatus.CANCELLED));
+        return activeOrders < rider.getCapacity();
     }
 
     @Transactional

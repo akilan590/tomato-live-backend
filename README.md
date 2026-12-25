@@ -108,6 +108,14 @@ CREATE TABLE IF NOT EXISTS rider_locations (
 );
 ```
 
+## Rider capacity and eligibility
+
+`RiderService.isEligibleForDispatch(riderId)` returns true only when the rider exists, is active, has opted in through `PATCH /api/riders/me/availability`, has a location ping less than 60 seconds old and has room for another order. Missing locations and pings exactly 60 seconds old are offline.
+
+PostgreSQL counts orders for that rider excluding DELIVERED and CANCELLED. With capacity 2, one READY order and one DELIVERED order leave one slot. A second active order fills the last slot. Going offline or reaching capacity leaves the rider's availability preference unchanged.
+
+This read-only check does not reserve a slot. Future dispatch code must enforce capacity in the same transaction as assignment, for example by locking the rider row and checking capacity again before writing the assignment.
+
 ## Create an order
 
 Send `POST /api/orders` with `Content-Type: application/json`, `Authorization: Bearer <customer-token>` and `Idempotency-Key: <unique-key>`. Use a fresh UUID for each intended order and keep it for retries. Keys accept 1–128 visible ASCII characters excluding commas. Replace the restaurant ID below with an existing restaurant UUID.
