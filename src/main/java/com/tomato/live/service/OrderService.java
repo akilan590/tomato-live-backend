@@ -34,16 +34,24 @@ public class OrderService {
     private final OrderRepository orders;
     private final PaymentRepository payments;
     private final DispatchJobRepository dispatchJobs;
+    private final TrackingService tracking;
 
     public OrderService(UserRepository users, RestaurantRepository restaurants, OrderRepository orders,
                         PaymentRepository payments, DispatchJobRepository dispatchJobs,
-                        ApplicationEventPublisher events) {
+                        ApplicationEventPublisher events, TrackingService tracking) {
+        this.tracking = tracking;
         this.users = users;
         this.restaurants = restaurants;
         this.orders = orders;
         this.payments = payments;
         this.dispatchJobs = dispatchJobs;
         this.events = events;
+    }
+
+    @Transactional(readOnly = true)
+    public OrderResponse get(UUID id, UUID actorId, UserRole role) {
+        tracking.authorize(id, actorId, role);
+        return OrderResponse.from(orders.findById(id).orElseThrow());
     }
 
     public record Result(OrderResponse order, boolean created) {
@@ -69,7 +77,7 @@ public class OrderService {
 
         Restaurant restaurant = restaurants.findById(request.restaurantId())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Restaurant not found"));
-        Order order = new Order(customer, restaurant, key);
+        Order order = new Order(customer, restaurant, key, request.destination());
         for (OrderItemRequest item : request.items()) {
             order.addItem(item.name().strip(), item.quantity(), item.price());
         }
@@ -121,6 +129,9 @@ public class OrderService {
     }
 
     private boolean matches(Order order, CreateOrderRequest request) {
+        if (!java.util.Objects.equals(order.getDestination(), request.destination())) {
+            return false;
+        }
         List<OrderItem> items = order.getItems();
         if (!order.getRestaurant().getId().equals(request.restaurantId()) || items.size() != request.items().size()) {
             return false;

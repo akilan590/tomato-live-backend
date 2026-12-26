@@ -8,6 +8,7 @@ import com.tomato.live.dto.UpdateLocationRequest;
 import com.tomato.live.entity.UserRole;
 import com.tomato.live.service.RiderService;
 import jakarta.validation.Valid;
+import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -19,8 +20,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
-
-import java.util.UUID;
+import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 @RequestMapping("/api/riders")
@@ -53,10 +53,18 @@ public class RiderController {
         return riders.updateAvailability(UUID.fromString(jwt.getSubject()), request.available());
     }
 
-    @PostMapping("/me/location")
-    public RiderLocationResponse updateLocation(@AuthenticationPrincipal Jwt jwt,
+    @PostMapping({"/me/location", "/{id}/location"})
+    public RiderLocationResponse updateLocation(@AuthenticationPrincipal Jwt jwt, @PathVariable(required = false) UUID id,
                                                 @Valid @RequestBody UpdateLocationRequest request) {
-        return riders.updateLocation(UUID.fromString(jwt.getSubject()), request);
+        return riders.updateLocation(ownId(jwt, id), request);
+    }
+
+    static UUID ownId(Jwt jwt, UUID id) {
+        UUID actor = UUID.fromString(jwt.getSubject());
+        if (id != null && !id.equals(actor)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Rider ID mismatch");
+        }
+        return actor;
     }
 
     @GetMapping("/{id}/location")

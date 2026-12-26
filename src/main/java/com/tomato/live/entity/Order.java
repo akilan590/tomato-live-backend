@@ -3,6 +3,7 @@ package com.tomato.live.entity;
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.Embedded;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.FetchType;
@@ -34,7 +35,9 @@ import java.util.UUID;
         @Index(name = "idx_orders_restaurant_status", columnList = "restaurant_id, status"),
         @Index(name = "idx_orders_rider_status", columnList = "rider_id, status")
 })
-@Check(constraints = "total >= 0")
+@Check(constraints = "total >= 0 and ((delivery_latitude is null and delivery_longitude is null) or " +
+        "(delivery_latitude is not null and delivery_longitude is not null and " +
+        "delivery_latitude between -90 and 90 and delivery_longitude between -180 and 180))")
 public class Order {
     @Id
     @GeneratedValue(strategy = GenerationType.UUID)
@@ -61,6 +64,9 @@ public class Order {
     @ColumnDefault("gen_random_uuid()::text")
     private String idempotencyKey;
 
+    @Embedded
+    private DeliveryDestination destination;
+
     @OneToMany(mappedBy = "order", cascade = CascadeType.PERSIST)
     @OrderBy("lineNumber ASC")
     private List<OrderItem> items = new ArrayList<>();
@@ -84,18 +90,23 @@ public class Order {
     }
 
     public Order(User customer, Restaurant restaurant, BigDecimal total) {
-        this(customer, restaurant, UUID.randomUUID().toString());
+        this(customer, restaurant, UUID.randomUUID().toString(), null);
         this.total = total;
     }
 
-    public Order(User customer, Restaurant restaurant, String idempotencyKey) {
+    public Order(User customer, Restaurant restaurant, String idempotencyKey, DeliveryDestination destination) {
         if (customer.getRole() != UserRole.CUSTOMER) {
             throw new IllegalArgumentException("Expected a CUSTOMER account");
         }
         this.customer = customer;
         this.restaurant = restaurant;
         this.idempotencyKey = idempotencyKey;
+        this.destination = destination;
         this.total = BigDecimal.ZERO;
+    }
+
+    public DeliveryDestination getDestination() {
+        return destination;
     }
 
     public void addItem(String name, int quantity, BigDecimal price) {

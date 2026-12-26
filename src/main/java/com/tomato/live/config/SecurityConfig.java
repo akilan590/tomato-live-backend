@@ -58,6 +58,9 @@ public class SecurityConfig {
                                 writeError(mapper, response, 403, "Access denied")))
                 .authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
+                        .requestMatchers(HttpMethod.GET, "/health", "/docs", "/swagger-ui/**",
+                                "/api/docs", "/api/docs/**", "/api/docs.yaml").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/eval/actors").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/payments/webhook").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/orders", "/api/support/ask").hasRole("CUSTOMER")

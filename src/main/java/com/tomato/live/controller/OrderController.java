@@ -2,12 +2,18 @@ package com.tomato.live.controller;
 
 import com.tomato.live.dto.CreateOrderRequest;
 import com.tomato.live.dto.OrderResponse;
+import com.tomato.live.dto.TrackingResponse;
 import com.tomato.live.dto.UpdateOrderStatusRequest;
 import com.tomato.live.entity.UserRole;
 import com.tomato.live.service.OrderService;
 import com.tomato.live.service.TrackingStreams;
-import jakarta.validation.Valid;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import jakarta.servlet.http.HttpServletResponse;
+import jakarta.validation.Valid;
+import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -22,8 +28,6 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-import java.util.UUID;
-
 @RestController
 public class OrderController {
     private final OrderService orders;
@@ -34,6 +38,16 @@ public class OrderController {
         this.tracking = tracking;
     }
 
+    @GetMapping("/api/orders/{id}")
+    public OrderResponse get(@PathVariable UUID id, @AuthenticationPrincipal Jwt jwt) {
+        return orders.get(id, UUID.fromString(jwt.getSubject()), UserRole.valueOf(jwt.getClaimAsString("role")));
+    }
+
+    @Operation(summary = "Stream order tracking",
+            description = "Initial tracking snapshot followed by committed updates. Heartbeats every 15 seconds.",
+            responses = @ApiResponse(responseCode = "200",
+                    content = @Content(mediaType = "text/event-stream",
+                            schema = @Schema(implementation = TrackingResponse.class))))
     @GetMapping(value = "/api/orders/{id}/track", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter track(@PathVariable UUID id, @AuthenticationPrincipal Jwt jwt, HttpServletResponse response) {
         response.setHeader("Cache-Control", "no-store");
@@ -42,9 +56,13 @@ public class OrderController {
                 UserRole.valueOf(jwt.getClaimAsString("role")), jwt.getExpiresAt());
     }
 
+    @Operation(summary = "Create a customer order or replay the same request",
+            responses = @ApiResponse(responseCode = "201", description = "Order created",
+                    content = @Content(schema = @Schema(implementation = OrderResponse.class))))
     @PostMapping("/api/orders")
     public ResponseEntity<OrderResponse> create(
             @AuthenticationPrincipal Jwt jwt,
+            @io.swagger.v3.oas.annotations.Parameter(required = true, description = "Unique per customer, 1–128 printable characters")
             @RequestHeader(value = "Idempotency-Key", required = false) String key,
             @Valid @RequestBody CreateOrderRequest request) {
         if (key == null || !key.matches("[!-~]{1,128}") || key.contains(",")) {

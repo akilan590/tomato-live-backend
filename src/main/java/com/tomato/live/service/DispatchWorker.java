@@ -14,9 +14,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
+import java.time.Duration;
 import java.util.UUID;
 
 @Component
@@ -30,6 +32,10 @@ public class DispatchWorker {
     private final RiderOfferService offerService;
     private final TransactionTemplate transaction;
     private final double radiusKm;
+    private volatile Instant nextCheck = Instant.EPOCH;
+
+    @Value("${app.dispatch.idle-check:PT0S}")
+    private Duration idleCheck;
 
     public DispatchWorker(DispatchJobRepository jobs, RiderLocationRepository locations,
                           RiderRepository riders, RiderService riderService, RiderOfferRepository offers,
@@ -49,6 +55,26 @@ public class DispatchWorker {
     }
 
     @Scheduled(fixedDelayString = "${app.dispatch.poll-ms}", initialDelayString = "${app.dispatch.initial-delay-ms:0}")
+    public void scheduledPoll() {
+        if (Instant.now().isBefore(nextCheck)) return;
+        poll();
+        if (!idleCheck.isZero()) {
+            // Set the deadline first so a concurrent commit can always wake the next tick.
+            nextCheck = Instant.now().plus(idleCheck);
+            try {
+                if (jobs.hasPendingWork()) nextCheck = Instant.EPOCH;
+            } catch (RuntimeException failure) {
+                nextCheck = Instant.EPOCH;
+                throw failure;
+            }
+        }
+    }
+
+    @TransactionalEventListener
+    public void wake(TrackingService.OrderChanged change) {
+        nextCheck = Instant.EPOCH;
+    }
+
     public void poll() {
         for (UUID offerId : offers.findExpiredIds()) {
             try {

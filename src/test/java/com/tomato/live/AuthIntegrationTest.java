@@ -49,6 +49,13 @@ class AuthIntegrationTest {
     @Autowired JwtService tokens;
 
     private final String email = UUID.randomUUID() + "@example.org";
+
+    @Test
+    void evaluationIsAbsentByDefault() throws Exception {
+        mvc.perform(post("/api/eval/actors").contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/health")).andExpect(status().isOk());
+    }
     private final String password = UUID.randomUUID().toString();
 
     private ResultActions send(String path, Object body) throws Exception {

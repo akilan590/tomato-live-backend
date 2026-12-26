@@ -55,7 +55,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest(properties = "app.support.model=")
+@SpringBootTest(properties = {"app.support.model=", "app.dispatch.idle-check=PT30M"})
 @ActiveProfiles("dev")
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @EnabledIfEnvironmentVariable(named = "RUN_DB_TESTS", matches = "true")
@@ -192,19 +192,40 @@ class OrderIntegrationTest {
     }
 
     @Test
-    void trackingFollowsAssignmentLocationPickupAndDelivery() throws Exception {
+    void registrationThroughDeliveryWithLiveTracking() throws Exception {
+        worker.scheduledPoll();
+        String email = UUID.randomUUID() + "@example.org";
+        String password = UUID.randomUUID().toString();
+        mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(new com.tomato.live.dto.RegisterRequest("Test", email, password, null))))
+                .andExpect(status().isCreated());
+        customer = users.findByEmail(email).orElseThrow();
+        accounts.add(customer.getId());
+        var login = mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(new com.tomato.live.dto.LoginRequest(email, password))))
+                .andExpect(status().isOk()).andReturn();
+        token = json.readTree(login.getResponse().getContentAsString()).get("token").asText();
         UUID rider = candidate(13.081, true, 0);
         UUID id = readyOrder();
+        assertJob(id, "PENDING", 0, 0);
+        mvc.perform(get("/api/orders/{id}", id).header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.customerId").value(customer.getId().toString()));
+        mvc.perform(get("/api/orders/{id}", id).header("Authorization", "Bearer " + tokens.issue(account(UserRole.CUSTOMER))))
+                .andExpect(status().isForbidden());
         var stream = track(id, "Bearer " + token);
         expectEvent(stream, "\"orderStatus\":\"READY\"");
         assertThat(stream.getResponse().getContentAsString()).contains("event:tracking", "\"rider\":null",
                 "\"etaMinutes\":null", id.toString(), "updatedAt").doesNotContain("email", "password", "customerId");
-        worker.poll();
-        decide(rider, pendingOffer(id, rider), "accept").andExpect(status().isOk());
+        worker.scheduledPoll();
+        var offer = pendingOffer(id, rider);
+        mvc.perform(get("/api/riders/{id}/offers", rider).header("Authorization", riderToken(rider)))
+                .andExpect(jsonPath("$.offers[0].offer_id").value(offer.toString()));
+        mvc.perform(post("/api/riders/{id}/offers/{offer}/accept", rider, offer)
+                .header("Authorization", riderToken(rider))).andExpect(status().isOk());
         expectEvent(stream, "\"etaMinutes\":1,");
         var second = track(id, riderToken(rider));
         expectEvent(second, rider.toString());
-        mvc.perform(post("/api/riders/me/location").header("Authorization", riderToken(rider))
+        mvc.perform(post("/api/riders/{id}/location", rider).header("Authorization", riderToken(rider))
                         .contentType(MediaType.APPLICATION_JSON).content("{\"latitude\":13.1,\"longitude\":80.27}"))
                 .andExpect(status().isOk());
         for (var client : List.of(stream, second)) {
@@ -303,6 +324,42 @@ class OrderIntegrationTest {
         ask(customer, "Why is my order late?").andExpect(jsonPath("$.etaMinutes").isEmpty())
                 .andExpect(jsonPath("$.answer", org.hamcrest.Matchers.containsString("outdated")))
                 .andExpect(jsonPath("$.rider.latitude").value(13.1));
+    }
+
+    @Test
+    void destinationIsValidatedAndPartOfTheIdempotencyKeyPayload() throws Exception {
+        String withDestination = body.replace("\"items\"", "\"destination\":{\"latitude\":13.12,\"longitude\":80.27},\"items\"");
+        for (String invalid : List.of(withDestination.replace("13.12", "91"),
+                withDestination.replace("80.27", "-181"), withDestination.replace("13.12", "null"))) {
+            send(token, key, invalid).andExpect(status().isBadRequest());
+        }
+        send(token, key, withDestination).andExpect(status().isCreated()).andExpect(jsonPath("$.destination").doesNotExist());
+        send(token, key, withDestination).andExpect(status().isOk());
+        send(token, key, body).andExpect(status().isConflict());
+        send(token, key, withDestination.replace("13.12", "13.13")).andExpect(status().isConflict());
+    }
+
+    @Test
+    void pickupSwitchesTrackingAndSupportToCustomerDestination() throws Exception {
+        body = body.replace("\"items\"", "\"destination\":{\"latitude\":13.12,\"longitude\":80.27},\"items\"");
+        UUID id = readyOrder();
+        User rider = assignTestRider(id);
+        transaction.executeWithoutResult(tx -> locations.saveLatest(rider.getId(), 13.08, 80.27, Instant.now()));
+        var stream = track(id, "Bearer " + token);
+        expectEvent(stream, "\"etaDestination\":\"RESTAURANT\"");
+        update(rider, id, "PICKED_UP").andExpect(status().isOk());
+        expectEvent(stream, "\"etaMinutes\":11,\"etaDestination\":\"CUSTOMER\"");
+        mvc.perform(post("/api/riders/me/location").header("Authorization", riderToken(rider.getId()))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"latitude\":13.1,\"longitude\":80.27}"))
+                .andExpect(status().isOk());
+        expectEvent(stream, "\"etaMinutes\":6,\"etaDestination\":\"CUSTOMER\"");
+        assertThat(stream.getResponse().getContentAsString()).doesNotContain("\"latitude\":13.12", "deliveryLatitude");
+        ask(customer, "Where is my order?").andExpect(jsonPath("$.etaMinutes").value(6))
+                .andExpect(jsonPath("$.etaDestination").value("CUSTOMER"))
+                .andExpect(jsonPath("$.answer", org.hamcrest.Matchers.containsString("delivery is 6 min")));
+        update(rider, id, "DELIVERED").andExpect(status().isOk());
+        expectEvent(stream, "DELIVERED");
+        ask(customer, "Where is my order?").andExpect(jsonPath("$.etaMinutes").isEmpty());
     }
 
     private UUID readyOrder() throws Exception {

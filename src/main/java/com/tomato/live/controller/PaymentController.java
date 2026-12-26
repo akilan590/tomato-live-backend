@@ -7,16 +7,19 @@ import com.fasterxml.jackson.databind.ObjectReader;
 import com.tomato.live.dto.PaymentEvent;
 import com.tomato.live.security.WebhookSignatureVerifier;
 import com.tomato.live.service.PaymentService;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.parameters.RequestBody;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Validator;
+import java.io.IOException;
+import java.util.Map;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
-
-import java.io.IOException;
-import java.util.Map;
 
 @RestController
 public class PaymentController {
@@ -36,8 +39,14 @@ public class PaymentController {
         this.payments = payments;
     }
 
+    @Operation(summary = "Record a verified payment",
+            description = "X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, timestamp + '.' + raw body)>. Five minute tolerance.",
+            requestBody = @RequestBody(required = true,
+                    content = @Content(mediaType = "application/json",
+                            schema = @Schema(implementation = PaymentEvent.class))))
     @PostMapping("/api/payments/webhook")
-    public Map<String, String> webhook(@RequestHeader(value = "X-Signature", required = false) String signature,
+    public Map<String, String> webhook(@io.swagger.v3.oas.annotations.Parameter(required = true)
+                                       @RequestHeader(value = "X-Signature", required = false) String signature,
                                        HttpServletRequest request) throws IOException {
         byte[] body = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
         if (body.length > MAX_BODY_BYTES) {

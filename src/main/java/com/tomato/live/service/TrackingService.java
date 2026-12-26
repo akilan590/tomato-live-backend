@@ -60,6 +60,7 @@ public class TrackingService {
         Instant updated = order.getUpdatedAt();
         RiderPosition rider = null;
         Integer eta = null;
+        String target = null;
         if (order.getRiderId() != null) {
             rider = new RiderPosition(order.getRiderId(), null, null);
             if (!finished && order.getLocationTime() != null) {
@@ -68,17 +69,22 @@ public class TrackingService {
                     updated = order.getLocationTime();
                 }
                 if (status == OrderStatus.READY) {
-                    eta = pickupMinutes(order);
+                    target = "RESTAURANT";
+                    eta = travelMinutes(order, order.getRestaurantLatitude(), order.getRestaurantLongitude());
+                } else if (status == OrderStatus.PICKED_UP && order.getDeliveryLatitude() != null
+                        && order.getDeliveryLongitude() != null) {
+                    target = "CUSTOMER";
+                    eta = travelMinutes(order, order.getDeliveryLatitude(), order.getDeliveryLongitude());
                 }
             }
         }
-        return new TrackingResponse(id, status, rider, eta, eta == null ? null : "RESTAURANT", updated);
+        return new TrackingResponse(id, status, rider, eta, target, updated);
     }
 
-    private int pickupMinutes(TrackingView order) {
+    private int travelMinutes(TrackingView order, double latitude, double longitude) {
         double lat = Math.toRadians(order.getLatitude());
-        double destination = Math.toRadians(order.getRestaurantLatitude());
-        double deltaLon = Math.toRadians(order.getRestaurantLongitude() - order.getLongitude());
+        double destination = Math.toRadians(latitude);
+        double deltaLon = Math.toRadians(longitude - order.getLongitude());
         double a = Math.pow(Math.sin((destination - lat) / 2), 2)
                 + Math.cos(lat) * Math.cos(destination) * Math.pow(Math.sin(deltaLon / 2), 2);
         double distanceKm = 2 * 6371 * Math.asin(Math.sqrt(Math.min(1, a)));

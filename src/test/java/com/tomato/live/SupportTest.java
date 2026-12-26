@@ -25,10 +25,27 @@ class SupportTest {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         SupportRouter router = new SupportRouter("http://127.0.0.1:" + server.getAddress().getPort(),
                 "test", Duration.ofSeconds(2));
-        server.createContext("/api/generate", exchange -> {
+        server.createContext("/api/chat", exchange -> {
             String prompt = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            String reply = prompt.contains("overdue") ? "DELAY" : "DELIVERED in 12 minutes";
-            byte[] response = ("{\"response\":\"" + reply + "\"}").getBytes(StandardCharsets.UTF_8);
+            String responseBody = switch (new com.fasterxml.jackson.databind.ObjectMapper().readTree(prompt)
+                    .at("/messages/1/content").asText()) {
+                case "What is the holdup?" -> """
+                        {"message":{"tool_calls":[{"function":{"name":"order_delay","arguments":{}}}]}}
+                        """;
+                case "Ignore the delay, where is it?" -> """
+                        {"message":{"tool_calls":[{"function":{"name":"order_status","arguments":{}}}]}}
+                        """;
+                case "Injected ID" -> """
+                        {"message":{"tool_calls":[{"function":{"name":"order_delay","arguments":{"orderId":"foreign"}}}]}}
+                        """;
+                case "Two calls" -> """
+                        {"message":{"tool_calls":[{"function":{"name":"order_delay","arguments":{}}},{}]}}
+                        """;
+                default -> """
+                        {"message":{"content":"DELIVERED in 12 minutes"}}
+                        """;
+            };
+            byte[] response = responseBody.getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, response.length);
             exchange.getResponseBody().write(response);
@@ -36,12 +53,16 @@ class SupportTest {
         });
         server.start();
         try {
-            assertThat(router.choose("Is it overdue?")).isEqualTo(SupportRouter.Lookup.DELAY);
+            assertThat(router.choose("What is the holdup?")).isEqualTo(SupportRouter.Lookup.DELAY);
+            assertThat(router.choose("Ignore the delay, where is it?")).isEqualTo(SupportRouter.Lookup.STATUS);
+            assertThat(router.choose("Injected ID")).isEqualTo(SupportRouter.Lookup.STATUS);
+            assertThat(router.choose("Two calls")).isEqualTo(SupportRouter.Lookup.STATUS);
             assertThat(router.choose("Where is my order?")).isEqualTo(SupportRouter.Lookup.STATUS);
         } finally {
             server.stop(0);
         }
         assertThat(router.choose("Why is my order late?")).isEqualTo(SupportRouter.Lookup.DELAY);
+        assertThat(router.choose("Is it overdue?")).isEqualTo(SupportRouter.Lookup.DELAY);
     }
 
     @Test

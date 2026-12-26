@@ -18,6 +18,8 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
         UUID getRestaurantId();
         double getRestaurantLatitude();
         double getRestaurantLongitude();
+        Double getDeliveryLatitude();
+        Double getDeliveryLongitude();
         UUID getRiderId();
         OrderStatus getStatus();
         Instant getUpdatedAt();
@@ -29,6 +31,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
     @Query("""
             select o.customer.id as customerId, r.id as restaurantId,
                    r.latitude as restaurantLatitude, r.longitude as restaurantLongitude,
+                   o.destination.latitude as deliveryLatitude, o.destination.longitude as deliveryLongitude,
                    o.rider.id as riderId, o.status as status, o.updatedAt as updatedAt,
                    l.latitude as latitude, l.longitude as longitude, l.updatedAt as locationTime
             from Order o join o.restaurant r left join RiderLocation l on l.id = o.rider.id

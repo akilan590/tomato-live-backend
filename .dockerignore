@@ -1,0 +1,8 @@
+**
+!pom.xml
+!src/
+!src/main/
+!src/main/**
+**/application-local.*
+**/application-secrets.*
+**/.env*

@@ -66,7 +66,13 @@ public class SupportService {
         }
         if (!snapshot.finished()) {
             if (order.getLocationTime() == null) answer += " Rider location is unavailable.";
-            answer += eta == null ? " ETA is unavailable." : " Estimated time to the restaurant is " + eta + " min.";
+            if (eta == null) {
+                answer += " ETA is unavailable.";
+            } else if (snapshot.orderStatus() == OrderStatus.PICKED_UP) {
+                answer += " Estimated time to delivery is " + eta + " min.";
+            } else {
+                answer += " Estimated time to the restaurant is " + eta + " min.";
+            }
         }
         return new Answer(answer, id, order.getStatus(), snapshot.rider(),
                 snapshot.finished() ? null : order.getLocationTime(), eta, eta == null ? null : snapshot.etaDestination());
