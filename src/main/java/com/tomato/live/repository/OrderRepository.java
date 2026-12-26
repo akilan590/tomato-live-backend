@@ -36,6 +36,13 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
             """)
     Optional<TrackingView> findTrackingView(UUID orderId);
 
+    @Query(value = """
+            select id from orders where customer_id = :customerId
+            order by (status in ('DELIVERED', 'CANCELLED')), created_at desc, id desc
+            limit 1
+            """, nativeQuery = true)
+    Optional<UUID> latestRelevantId(UUID customerId);
+
     long countByRiderIdAndStatusNotIn(UUID riderId, Collection<OrderStatus> excludedStatuses);
 
     Optional<Order> findByCustomerIdAndIdempotencyKey(UUID customerId, String idempotencyKey);

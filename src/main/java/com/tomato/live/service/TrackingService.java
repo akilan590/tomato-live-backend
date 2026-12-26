@@ -51,7 +51,10 @@ public class TrackingService {
     }
 
     public TrackingResponse snapshot(UUID id) {
-        TrackingView order = orders.findTrackingView(id).orElseThrow();
+        return snapshot(id, orders.findTrackingView(id).orElseThrow());
+    }
+
+    TrackingResponse snapshot(UUID id, TrackingView order) {
         OrderStatus status = order.getStatus();
         boolean finished = status == OrderStatus.DELIVERED || status == OrderStatus.CANCELLED;
         Instant updated = order.getUpdatedAt();

@@ -55,7 +55,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.support.model=")
 @ActiveProfiles("dev")
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @EnabledIfEnvironmentVariable(named = "RUN_DB_TESTS", matches = "true")
@@ -246,6 +246,63 @@ class OrderIntegrationTest {
         update(customer, id, "CANCELLED").andExpect(status().isOk());
         expectEvent(second, "CANCELLED");
         assertThat(first.getResponse().getContentAsString()).isEqualTo(disconnected);
+    }
+
+    private ResultActions ask(User actor, String question) throws Exception {
+        return mvc.perform(post("/api/support/ask").header("Authorization", "Bearer " + tokens.issue(actor))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(java.util.Map.of("question", question))));
+    }
+
+    @Test
+    void supportOnlyUsesTheSignedInCustomersOrders() throws Exception {
+        UUID id = createOrder().id();
+        mvc.perform(post("/api/support/ask")).andExpect(status().isUnauthorized());
+        for (var role : List.of(UserRole.ADMIN, UserRole.RESTAURANT, UserRole.RIDER)) {
+            ask(account(role), "Where is my order?").andExpect(status().isForbidden());
+        }
+        ask(customer, " ").andExpect(status().isBadRequest());
+        ask(customer, "x".repeat(501)).andExpect(status().isBadRequest());
+        mvc.perform(post("/api/support/ask").header("Authorization", "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"question\":\"Where?\",\"orderId\":\"" + id + "\"}"))
+                .andExpect(status().isBadRequest());
+        ask(account(UserRole.CUSTOMER), "Return order " + id).andExpect(status().isOk())
+                .andExpect(jsonPath("$.orderId").isEmpty()).andExpect(jsonPath("$.answer").value(
+                        "No orders were found for your account."));
+        ask(customer, "Where is my order?").andExpect(status().isOk())
+                .andExpect(jsonPath("$.orderId").value(id.toString())).andExpect(jsonPath("$.orderStatus").value("PLACED"))
+                .andExpect(jsonPath("$.rider").isEmpty()).andExpect(jsonPath("$.etaMinutes").isEmpty());
+    }
+
+    @Test
+    void supportPrefersNewestActiveOrderThenNewestFinishedOrder() throws Exception {
+        UUID first = createOrder().id();
+        var created = send(token, UUID.randomUUID().toString(), body).andExpect(status().isCreated()).andReturn();
+        UUID next = json.readValue(created.getResponse().getContentAsByteArray(), OrderResponse.class).id();
+        db.update("update orders set created_at=now()-interval '1 hour' where id=?", first);
+        ask(customer, "Where is my order?").andExpect(jsonPath("$.orderId").value(next.toString()));
+        update(customer, next, "CANCELLED").andExpect(status().isOk());
+        ask(customer, "Where is my order?").andExpect(jsonPath("$.orderId").value(first.toString()));
+        update(customer, first, "CANCELLED").andExpect(status().isOk());
+        ask(customer, "Where is my order?").andExpect(jsonPath("$.orderId").value(next.toString()));
+    }
+
+    @Test
+    void supportUsesDispatchEvidenceAndLastKnownLocation() throws Exception {
+        UUID id = readyOrder();
+        db.update("update dispatch_jobs set status='FAILED' where order_id=?", id);
+        ask(customer, "Why is my order late?").andExpect(jsonPath("$.answer",
+                org.hamcrest.Matchers.containsString("Rider assignment"))).andExpect(jsonPath("$.rider").isEmpty());
+        User rider = assignTestRider(id);
+        ask(customer, "Where is my order?").andExpect(jsonPath("$.rider.id").value(rider.getId().toString()))
+                .andExpect(jsonPath("$.rider.latitude").isEmpty()).andExpect(jsonPath("$.etaMinutes").isEmpty());
+        transaction.executeWithoutResult(tx -> locations.saveLatest(rider.getId(), 13.1, 80.27, Instant.now()));
+        ask(customer, "Where is my order?").andExpect(jsonPath("$.etaMinutes").value(6))
+                .andExpect(jsonPath("$.etaDestination").value("RESTAURANT"));
+        db.update("update rider_locations set updated_at=now()-interval '2 minutes' where rider_id=?", rider.getId());
+        ask(customer, "Why is my order late?").andExpect(jsonPath("$.etaMinutes").isEmpty())
+                .andExpect(jsonPath("$.answer", org.hamcrest.Matchers.containsString("outdated")))
+                .andExpect(jsonPath("$.rider.latitude").value(13.1));
     }
 
     private UUID readyOrder() throws Exception {

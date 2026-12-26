@@ -298,6 +298,40 @@ Heartbeat comments every 15 seconds require no database reads. Streams expire wi
 Reconnect with a valid bearer token for a fresh snapshot. Event history is not replayed.
 Subscriptions and notifications are local to one application instance.
 
+## Ask about an order
+
+Send a customer bearer token and JSON to `POST /api/support/ask`.
+
+```json
+{"question":"Why is my order late?"}
+```
+
+Only a nonblank text question of up to 500 characters is accepted. The JWT selects the
+account. The newest active order takes priority, followed by the newest order by creation
+time if all orders have ended. An empty account gets a message and null order fields.
+
+Run Ollama locally with `ollama serve` and an installed `qwen3.5:4b` model, or set
+`OLLAMA_MODEL` to another installed model. The default `OLLAMA_BASE_URL` is
+`http://127.0.0.1:11434`. Use a trusted endpoint because the question is sent verbatim.
+The model receives no database records. It can select only STATUS or DELAY.
+Java builds the reply from a read-only PostgreSQL snapshot. An empty model setting,
+invalid reply, timeout or service failure uses keyword routing. The default
+`OLLAMA_TIMEOUT` is `PT15S`.
+
+The internal classifier uses configurable ISO-8601 durations.
+
+| Setting | Default | Signal |
+|---|---|---|
+| SUPPORT_PREPARATION | PT30M | Time since acceptance while still ACCEPTED |
+| SUPPORT_ASSIGNMENT | PT5M | Time READY without a rider and with a dispatch job. Failed jobs flag immediately |
+| SUPPORT_LOCATION_AGE | PT60S | Age of the last rider position. Stale positions suppress ETA |
+| SUPPORT_DELIVERY | PT45M | Time since pickup with a recent rider position |
+
+Stage timing uses the order update timestamp because the current lifecycle updates it on
+status change and assignment. These windows flag elapsed time, not a proven root cause.
+The only available estimate is travel to pickup. Customer destination coordinates and
+historical delivery estimates are unavailable. Completed orders hide location data.
+
 ## Development database
 
 Use a dedicated development database. The `dev` profile in `application-dev.properties` enables Hibernate's `ddl-auto=update` to create missing tables and update the schema. The database itself must already exist and the database user needs schema creation privileges. Without this profile, automatic schema changes stay disabled. Use versioned migrations before deploying schema changes to production.
