@@ -13,6 +13,7 @@ import com.tomato.live.repository.OrderRepository;
 import com.tomato.live.repository.RiderLocationRepository;
 import com.tomato.live.repository.RiderRepository;
 import com.tomato.live.repository.UserRepository;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -25,6 +26,7 @@ import java.util.UUID;
 
 @Service
 public class RiderService {
+    private final ApplicationEventPublisher events;
     private final RiderRepository riders;
     private final RiderLocationRepository locations;
     private final OrderRepository orders;
@@ -32,12 +34,14 @@ public class RiderService {
     private final AuthService auth;
 
     public RiderService(RiderRepository riders, UserRepository users, AuthService auth,
-                        RiderLocationRepository locations, OrderRepository orders) {
+                        RiderLocationRepository locations, OrderRepository orders,
+                        ApplicationEventPublisher events) {
         this.riders = riders;
         this.locations = locations;
         this.orders = orders;
         this.users = users;
         this.auth = auth;
+        this.events = events;
     }
 
     @Transactional
@@ -100,6 +104,7 @@ public class RiderService {
 
         Instant updatedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
         locations.saveLatest(riderId, request.latitude(), request.longitude(), updatedAt);
+        events.publishEvent(new TrackingService.LocationChanged(riderId));
         return RiderLocationResponse.at(riderId, request.latitude(), request.longitude(), updatedAt, Instant.now());
     }
 

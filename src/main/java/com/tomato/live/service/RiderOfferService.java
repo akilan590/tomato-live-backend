@@ -9,6 +9,7 @@ import com.tomato.live.repository.DispatchJobRepository;
 import com.tomato.live.repository.OrderRepository;
 import com.tomato.live.repository.RiderOfferRepository;
 import com.tomato.live.repository.RiderRepository;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,6 +19,7 @@ import java.util.UUID;
 
 @Service
 public class RiderOfferService {
+    private final ApplicationEventPublisher events;
     private final RiderOfferRepository offers;
     private final OrderRepository orders;
     private final RiderRepository riders;
@@ -25,12 +27,14 @@ public class RiderOfferService {
     private final DispatchJobRepository jobs;
 
     public RiderOfferService(RiderOfferRepository offers, OrderRepository orders, RiderRepository riders,
-                             RiderService riderService, DispatchJobRepository jobs) {
+                             RiderService riderService, DispatchJobRepository jobs,
+                             ApplicationEventPublisher events) {
         this.offers = offers;
         this.orders = orders;
         this.riders = riders;
         this.riderService = riderService;
         this.jobs = jobs;
+        this.events = events;
     }
 
     @Transactional(readOnly = true)
@@ -51,6 +55,7 @@ public class RiderOfferService {
         decide(offerId, riderId, order.getId(), RiderOffer.Status.ACCEPTED);
         order.assignRider(rider);
         offers.closeOtherOffers(order.getId());
+        events.publishEvent(new TrackingService.OrderChanged(order.getId()));
     }
 
     @Transactional

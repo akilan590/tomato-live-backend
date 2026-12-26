@@ -14,6 +14,7 @@ import com.tomato.live.repository.RiderRepository;
 import com.tomato.live.repository.UserRepository;
 import com.tomato.live.security.JwtService;
 import com.tomato.live.service.DispatchWorker;
+import com.tomato.live.service.TrackingStreams;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
@@ -30,6 +31,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -45,6 +47,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.reset;
@@ -63,6 +66,7 @@ class OrderIntegrationTest {
     @Autowired RiderRepository riders;
     @Autowired RiderLocationRepository locations;
     @Autowired DispatchWorker worker;
+    @Autowired TrackingStreams streams;
     @MockitoSpyBean RiderOfferRepository offers;
     @Autowired JwtService tokens;
     @Autowired UserRepository users;
@@ -155,6 +159,93 @@ class OrderIntegrationTest {
                 .header("Authorization", "Bearer " + tokens.issue(actor))
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsBytes(java.util.Map.of("status", next))));
+    }
+
+    private MvcResult track(UUID order, String authorization) throws Exception {
+        return mvc.perform(get("/api/orders/{id}/track", order).header("Authorization", authorization)
+                        .accept(MediaType.TEXT_EVENT_STREAM))
+                .andExpect(request().asyncStarted()).andReturn();
+    }
+
+    private void expectEvent(MvcResult stream, String fragment) {
+        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(stream.getResponse().getContentAsString()).contains(fragment));
+    }
+
+    @Test
+    void trackingRequiresAuthenticationAndOwnership() throws Exception {
+        UUID id = createOrder().id();
+        mvc.perform(get("/api/orders/{id}/track", id)).andExpect(status().isUnauthorized());
+        for (UserRole role : List.of(UserRole.CUSTOMER, UserRole.RESTAURANT, UserRole.RIDER)) {
+            mvc.perform(get("/api/orders/{id}/track", id).accept(MediaType.TEXT_EVENT_STREAM)
+                            .header("Authorization", "Bearer " + tokens.issue(account(role))))
+                    .andExpect(status().isForbidden()).andExpect(jsonPath("$.status").value(403));
+        }
+        var admin = track(id, "Bearer " + tokens.issue(account(UserRole.ADMIN)));
+        var restaurant = track(id, "Bearer " + tokens.issue(owner));
+        expectEvent(admin, "\"orderStatus\":\"PLACED\"");
+        assertThat(admin.getResponse().getContentType()).startsWith("text/event-stream");
+        expectEvent(restaurant, "\"rider\":null");
+        update(customer, id, "CANCELLED").andExpect(status().isOk());
+        expectEvent(admin, "CANCELLED");
+        expectEvent(restaurant, "CANCELLED");
+    }
+
+    @Test
+    void trackingFollowsAssignmentLocationPickupAndDelivery() throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        UUID id = readyOrder();
+        var stream = track(id, "Bearer " + token);
+        expectEvent(stream, "\"orderStatus\":\"READY\"");
+        assertThat(stream.getResponse().getContentAsString()).contains("event:tracking", "\"rider\":null",
+                "\"etaMinutes\":null", id.toString(), "updatedAt").doesNotContain("email", "password", "customerId");
+        worker.poll();
+        decide(rider, pendingOffer(id, rider), "accept").andExpect(status().isOk());
+        expectEvent(stream, "\"etaMinutes\":1,");
+        var second = track(id, riderToken(rider));
+        expectEvent(second, rider.toString());
+        mvc.perform(post("/api/riders/me/location").header("Authorization", riderToken(rider))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"latitude\":13.1,\"longitude\":80.27}"))
+                .andExpect(status().isOk());
+        for (var client : List.of(stream, second)) {
+            expectEvent(client, "\"etaMinutes\":6,");
+            assertThat(client.getResponse().getContentAsString()).contains("\"latitude\":13.1", "RESTAURANT");
+        }
+        User assigned = users.findById(rider).orElseThrow();
+        update(assigned, id, "PICKED_UP").andExpect(status().isOk());
+        expectEvent(second, "PICKED_UP");
+        assertThat(second.getResponse().getContentAsString().split("PICKED_UP")[1]).contains("\"etaMinutes\":null");
+        update(assigned, id, "DELIVERED").andExpect(status().isOk());
+        expectEvent(stream, "DELIVERED");
+        assertThat(stream.getResponse().getContentAsString().split("DELIVERED")[1]).contains("\"latitude\":null");
+        var reopened = track(id, "Bearer " + token);
+        expectEvent(reopened, "DELIVERED");
+        assertThat(reopened.getResponse().getContentAsString()).contains("\"latitude\":null", "\"etaMinutes\":null");
+    }
+
+    @Test
+    void disconnectAndRollbackLeaveOtherViewerConnected() throws Exception {
+        UUID id = createOrder().id();
+        var first = track(id, "Bearer " + token);
+        var second = track(id, "Bearer " + token);
+        expectEvent(first, "PLACED");
+        expectEvent(second, "PLACED");
+        first.getRequest().getAsyncContext().complete();
+        String disconnected = first.getResponse().getContentAsString();
+        transaction.executeWithoutResult(tx -> {
+            try {
+                update(customer, id, "CANCELLED").andExpect(status().isOk());
+            } catch (Exception ex) {
+                throw new AssertionError(ex);
+            }
+            tx.setRollbackOnly();
+        });
+        streams.heartbeat();
+        expectEvent(second, ":heartbeat");
+        assertThat(second.getResponse().getContentAsString()).doesNotContain("CANCELLED");
+        update(customer, id, "CANCELLED").andExpect(status().isOk());
+        expectEvent(second, "CANCELLED");
+        assertThat(first.getResponse().getContentAsString()).isEqualTo(disconnected);
     }
 
     private UUID readyOrder() throws Exception {

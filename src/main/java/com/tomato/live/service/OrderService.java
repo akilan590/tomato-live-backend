@@ -15,6 +15,7 @@ import com.tomato.live.repository.OrderRepository;
 import com.tomato.live.repository.PaymentRepository;
 import com.tomato.live.repository.RestaurantRepository;
 import com.tomato.live.repository.UserRepository;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -27,6 +28,7 @@ import java.util.UUID;
 @Service
 public class OrderService {
     private static final BigDecimal MAX_TOTAL = new BigDecimal("9999999999.99");
+    private final ApplicationEventPublisher events;
     private final UserRepository users;
     private final RestaurantRepository restaurants;
     private final OrderRepository orders;
@@ -34,12 +36,14 @@ public class OrderService {
     private final DispatchJobRepository dispatchJobs;
 
     public OrderService(UserRepository users, RestaurantRepository restaurants, OrderRepository orders,
-                        PaymentRepository payments, DispatchJobRepository dispatchJobs) {
+                        PaymentRepository payments, DispatchJobRepository dispatchJobs,
+                        ApplicationEventPublisher events) {
         this.users = users;
         this.restaurants = restaurants;
         this.orders = orders;
         this.payments = payments;
         this.dispatchJobs = dispatchJobs;
+        this.events = events;
     }
 
     public record Result(OrderResponse order, boolean created) {
@@ -101,6 +105,7 @@ public class OrderService {
         if (next == OrderStatus.READY) {
             dispatchJobs.save(new DispatchJob(order));
         }
+        events.publishEvent(new TrackingService.OrderChanged(orderId));
         return OrderResponse.from(order);
     }
 

@@ -264,6 +264,40 @@ CREATE INDEX idx_offers_order ON rider_offers(order_id);
 CREATE INDEX idx_offers_expiry ON rider_offers(status, expires_at);
 ```
 
+## Track an order with Server-Sent Events
+
+Open `GET /api/orders/{id}/track` with the JWT of the customer who placed the order,
+the restaurant owner, the assigned rider or an admin. For example, in PowerShell
+
+```powershell
+curl.exe -N -H "Authorization: Bearer $token" -H "Accept: text/event-stream" "http://localhost:8080/api/orders/$orderId/track"
+```
+
+The first `tracking` event gives the current snapshot. Later events use the same format.
+
+```text
+event:tracking
+data:{"orderId":"c533064b-22e9-4862-9d7f-2938fc009232","orderStatus":"READY","rider":{"id":"ddc49be0-64cf-4b82-a657-26b32a3baf52","latitude":13.1,"longitude":80.27},"etaMinutes":6,"etaDestination":"RESTAURANT","updatedAt":"2026-12-26T09:00:00Z"}
+
+```
+
+Before assignment, `rider` is null. Coordinates are the last reported position and may be stale.
+`updatedAt` is the later of the order and visible location timestamps.
+On delivery or cancellation the server sends the final order status with coordinates hidden
+and closes the stream. Stop reconnecting after either final status.
+
+While the assigned order is READY, `etaMinutes` estimates travel to the restaurant for pickup.
+The Haversine formula estimates straight-line distance on a sphere of radius 6,371 km.
+Divide kilometres by `TRACKING_SPEED_KMH` (default 25), multiply by 60 and round up.
+This ignores roads, traffic and waiting time. Missing rider coordinates yield a null estimate.
+After pickup both ETA fields are null because the order has no customer destination coordinates.
+
+Committed changes to order status, assignment or rider location trigger a fresh snapshot
+shared by viewers of that order. Rapid changes may combine into one current snapshot.
+Heartbeat comments every 15 seconds require no database reads. Streams expire with the JWT.
+Reconnect with a valid bearer token for a fresh snapshot. Event history is not replayed.
+Subscriptions and notifications are local to one application instance.
+
 ## Development database
 
 Use a dedicated development database. The `dev` profile in `application-dev.properties` enables Hibernate's `ddl-auto=update` to create missing tables and update the schema. The database itself must already exist and the database user needs schema creation privileges. Without this profile, automatic schema changes stay disabled. Use versioned migrations before deploying schema changes to production.

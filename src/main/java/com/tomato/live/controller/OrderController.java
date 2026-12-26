@@ -5,26 +5,41 @@ import com.tomato.live.dto.OrderResponse;
 import com.tomato.live.dto.UpdateOrderStatusRequest;
 import com.tomato.live.entity.UserRole;
 import com.tomato.live.service.OrderService;
+import com.tomato.live.service.TrackingStreams;
 import jakarta.validation.Valid;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.UUID;
 
 @RestController
 public class OrderController {
     private final OrderService orders;
+    private final TrackingStreams tracking;
 
-    public OrderController(OrderService orders) {
+    public OrderController(OrderService orders, TrackingStreams tracking) {
         this.orders = orders;
+        this.tracking = tracking;
+    }
+
+    @GetMapping(value = "/api/orders/{id}/track", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter track(@PathVariable UUID id, @AuthenticationPrincipal Jwt jwt, HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("X-Accel-Buffering", "no");
+        return tracking.subscribe(id, UUID.fromString(jwt.getSubject()),
+                UserRole.valueOf(jwt.getClaimAsString("role")), jwt.getExpiresAt());
     }
 
     @PostMapping("/api/orders")

@@ -152,6 +152,16 @@ class RiderIntegrationTest {
     }
 
     @Test
+    void finishingAnOrderRestoresCapacityWithoutTogglingAvailability() throws Exception {
+        UUID id = onlineAvailableRider(1).getId();
+        seedOrders(id, OrderStatus.PICKED_UP);
+        assertThat(riderService.isEligibleForDispatch(id)).isFalse();
+
+        db.update("update orders set status='DELIVERED' where rider_id=?", id);
+        assertThat(riderService.isEligibleForDispatch(id)).isTrue();
+    }
+
+    @Test
     void respectsCustomCapacityAndOverCapacity() throws Exception {
         UUID id = onlineAvailableRider(1).getId();
         seedOrders(id, OrderStatus.READY);
@@ -341,6 +351,8 @@ class RiderIntegrationTest {
     @Test
     void selfServiceRequiresRiderAndExistingProfile() throws Exception {
         mvc.perform(get("/api/riders/me")).andExpect(status().isUnauthorized());
+        mvc.perform(patch("/api/riders/me/availability").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"available\":true}")).andExpect(status().isUnauthorized());
         for (String actor : List.of(admin, bearer(account(UserRole.CUSTOMER)), bearer(account(UserRole.RESTAURANT)))) {
             mvc.perform(get("/api/riders/me").header("Authorization", actor)).andExpect(status().isForbidden());
             availability(actor, "{\"available\":true}").andExpect(status().isForbidden());
