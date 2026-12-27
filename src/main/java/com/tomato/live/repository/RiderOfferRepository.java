@@ -12,8 +12,10 @@ import java.util.UUID;
 public interface RiderOfferRepository extends JpaRepository<RiderOffer, UUID> {
     @Query(value = """
             select f.* from rider_offers f join orders o on o.id=f.order_id
+            left join orders second_order on second_order.id=f.second_order_id
             where f.rider_id=:riderId and f.status='PENDING' and f.expires_at > clock_timestamp()
               and o.status='READY' and o.rider_id is null
+              and (f.second_order_id is null or (second_order.status='READY' and second_order.rider_id is null))
             order by f.expires_at, f.id
             """, nativeQuery = true)
     List<RiderOffer> findLiveOffers(UUID riderId);
@@ -24,10 +26,10 @@ public interface RiderOfferRepository extends JpaRepository<RiderOffer, UUID> {
             """, nativeQuery = true)
     List<UUID> findExpiredIds();
 
-    @Query("select f.rider.id from RiderOffer f where f.order.id = :orderId")
+    @Query("select f.rider.id from RiderOffer f where f.order.id = :orderId or f.secondOrder.id = :orderId")
     Set<UUID> previousRiders(UUID orderId);
 
-    @Query("select count(f) > 0 from RiderOffer f where f.order.id = :orderId and f.status = :status")
+    @Query("select count(f) > 0 from RiderOffer f where (f.order.id = :orderId or f.secondOrder.id = :orderId) and f.status = :status")
     boolean existsByOrderIdAndStatus(UUID orderId, RiderOffer.Status status);
 
     @Modifying
@@ -47,7 +49,7 @@ public interface RiderOfferRepository extends JpaRepository<RiderOffer, UUID> {
 
     @Modifying
     @Query(value = """
-            update rider_offers set status='EXPIRED' where order_id=:orderId and status='PENDING'
+            update rider_offers set status='EXPIRED' where (order_id=:orderId or second_order_id=:orderId) and status='PENDING'
             """, nativeQuery = true)
     void closeOtherOffers(UUID orderId);
 }

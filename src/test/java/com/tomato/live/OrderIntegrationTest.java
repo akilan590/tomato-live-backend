@@ -19,6 +19,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -78,6 +80,7 @@ class OrderIntegrationTest {
     private final String key = UUID.randomUUID().toString();
     private User customer;
     private User owner;
+    private User secondOwner;
     private String token;
     private String body;
 
@@ -106,16 +109,21 @@ class OrderIntegrationTest {
     @AfterEach
     void cleanup() {
         transaction.executeWithoutResult(status -> {
-            db.update("delete from rider_offers where order_id in (select id from orders where restaurant_id=?)", owner.getId());
-            db.update("delete from dispatch_jobs where order_id in (select id from orders where restaurant_id=?)", owner.getId());
+            var kitchens = secondOwner == null ? List.of(owner) : List.of(owner, secondOwner);
+            for (User kitchen : kitchens) {
+                db.update("delete from rider_offers where order_id in (select id from orders where restaurant_id=?)", kitchen.getId());
+            }
             for (UUID id : accounts) {
                 db.update("delete from rider_locations where rider_id=?", id);
             }
-            db.update("delete from payments where order_id in (select id from orders where restaurant_id=?)", owner.getId());
-            db.update("delete from order_items where order_id in (select id from orders where restaurant_id=?)", owner.getId());
-            db.update("delete from orders where restaurant_id=?", owner.getId());
+            for (User kitchen : kitchens) {
+                db.update("delete from dispatch_jobs where order_id in (select id from orders where restaurant_id=?)", kitchen.getId());
+                db.update("delete from payments where order_id in (select id from orders where restaurant_id=?)", kitchen.getId());
+                db.update("delete from order_items where order_id in (select id from orders where restaurant_id=?)", kitchen.getId());
+                db.update("delete from orders where restaurant_id=?", kitchen.getId());
+                restaurants.deleteById(kitchen.getId());
+            }
             riders.deleteAllById(accounts);
-            restaurants.deleteById(owner.getId());
             users.deleteAllById(accounts);
         });
     }
@@ -360,6 +368,182 @@ class OrderIntegrationTest {
         update(rider, id, "DELIVERED").andExpect(status().isOk());
         expectEvent(stream, "DELIVERED");
         ask(customer, "Where is my order?").andExpect(jsonPath("$.etaMinutes").isEmpty());
+    }
+
+    private UUID readyForDelivery(User buyer, User kitchen, double latitude) throws Exception {
+        var payload = json.readTree(body.replace(owner.getId().toString(), kitchen.getId().toString()));
+        ((com.fasterxml.jackson.databind.node.ObjectNode) payload).putObject("destination")
+                .put("latitude", latitude).put("longitude", 80.27);
+        String requestKey = UUID.randomUUID().toString();
+        var result = send(tokens.issue(buyer), requestKey, payload.toString()).andExpect(status().isCreated()).andReturn();
+        UUID id = json.readValue(result.getResponse().getContentAsByteArray(), OrderResponse.class).id();
+        signed(event(id, "400").replace(key, requestKey)).andExpect(status().isOk());
+        update(kitchen, id, "ACCEPTED").andExpect(status().isOk());
+        update(kitchen, id, "READY").andExpect(status().isOk());
+        return id;
+    }
+
+    private User otherKitchen(double latitude) {
+        transaction.executeWithoutResult(tx -> {
+            secondOwner = account(UserRole.RESTAURANT);
+            restaurants.saveAndFlush(new Restaurant(secondOwner, "Second", latitude, 80.27));
+        });
+        return secondOwner;
+    }
+
+    private UUID batch(UUID rider) {
+        return db.queryForObject("select id from rider_offers where rider_id=? and second_order_id is not null and status='PENDING'",
+                UUID.class, rider);
+    }
+
+    private UUID assigned(UUID id) {
+        return db.queryForObject("select rider_id from orders where id=?", UUID.class, id);
+    }
+
+    @Test
+    void batchFollowsShorterRouteWithIndependentTracking() throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        User other = account(UserRole.CUSTOMER);
+        UUID b = readyForDelivery(other, otherKitchen(13.082), 13.13);
+        UUID a = readyForDelivery(customer, owner, 13.12);
+        var first = track(a, "Bearer " + token);
+        var second = track(b, "Bearer " + tokens.issue(other));
+        worker.poll();
+        worker.poll();
+        UUID offer = batch(rider);
+        mvc.perform(get("/api/riders/me/offers").header("Authorization", riderToken(rider)))
+                .andExpect(jsonPath("$.offers.length()").value(1))
+                .andExpect(jsonPath("$.offers[0].order_ids[0]").value(a.toString()))
+                .andExpect(jsonPath("$.offers[0].order_ids[1]").value(b.toString()));
+        decide(rider, offer, "accept").andExpect(status().isOk());
+        assertThat(assigned(a)).isEqualTo(rider);
+        assertThat(assigned(b)).isEqualTo(rider);
+        User courier = users.findById(rider).orElseThrow();
+        update(courier, a, "PICKED_UP").andExpect(status().isOk());
+        update(courier, b, "PICKED_UP").andExpect(status().isOk());
+        mvc.perform(post("/api/riders/me/location").header("Authorization", riderToken(rider))
+                .contentType(MediaType.APPLICATION_JSON).content("{\"latitude\":13.1,\"longitude\":80.27}"))
+                .andExpect(status().isOk());
+        expectEvent(first, "\"etaMinutes\":6,\"etaDestination\":\"CUSTOMER\"");
+        expectEvent(second, "\"etaMinutes\":9,\"etaDestination\":\"CUSTOMER\"");
+        update(courier, a, "DELIVERED").andExpect(status().isOk());
+        expectEvent(first, "DELIVERED");
+        assertThat(second.getResponse().getContentAsString()).doesNotContain(a.toString(), "DELIVERED");
+        assertThat(first.getResponse().getContentAsString()).doesNotContain(b.toString());
+        update(courier, b, "DELIVERED").andExpect(status().isOk());
+        expectEvent(second, "DELIVERED");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"13.10,13.12,13.13,2", "13.081,13.12,13.16,2",
+            "13.084,13.080,13.084,2", "13.081,13.12,13.13,1"})
+    void batchFallsBackForPickupDeliveryDetourOrCapacity(double pickup, double da, double dbLat, int capacity)
+            throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        db.update("update riders set capacity=? where id=?", capacity, rider);
+        UUID a = readyForDelivery(customer, owner, da);
+        UUID b = readyForDelivery(customer, otherKitchen(pickup), dbLat);
+        worker.poll();
+        assertThat(pendingOffer(a, rider)).isNotEqualTo(pendingOffer(b, rider));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true", "false"})
+    void batchRequeuesBothAndSkipsPreviousRider(boolean expire) throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        UUID next = candidate(13.082, true, 0);
+        UUID a = readyForDelivery(customer, owner, 13.12);
+        UUID b = readyForDelivery(customer, owner, 13.13);
+        worker.poll();
+        UUID offer = batch(rider);
+        decide(next, offer, "accept").andExpect(status().isForbidden());
+        if (expire) {
+            db.update("update rider_offers set expires_at=now() where id=?", offer);
+            decide(rider, offer, "accept").andExpect(status().isConflict());
+        } else {
+            decide(rider, offer, "reject").andExpect(status().isOk());
+        }
+        worker.poll();
+        assertThat(batch(next)).isNotNull();
+        assertThat(assigned(a)).isNull();
+        assertThat(assigned(b)).isNull();
+        assertThat(db.queryForObject("select status from rider_offers where id=?", String.class, offer))
+                .isEqualTo(expire ? "EXPIRED" : "REJECTED");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"capacity", "busy", "assigned", "cancelled", "unpaid"})
+    void batchAcceptanceRechecksBothOrdersAndSlots(String change) throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        UUID a = readyForDelivery(customer, owner, 13.12);
+        UUID b = readyForDelivery(customer, owner, 13.13);
+        worker.poll();
+        UUID offer = batch(rider);
+        switch (change) {
+            case "capacity" -> db.update("update riders set capacity=1 where id=?", rider);
+            case "busy" -> db.update("update orders set rider_id=? where id=?", rider, readyOrder());
+            case "assigned" -> assignTestRider(b);
+            case "cancelled" -> update(owner, b, "CANCELLED").andExpect(status().isOk());
+            case "unpaid" -> db.update("delete from payments where order_id=?", b);
+        }
+        decide(rider, offer, "accept").andExpect(status().isConflict());
+        assertThat(assigned(a)).isNull();
+        assertThat(assigned(b)).isNotEqualTo(rider);
+        assertThat(batch(rider)).isEqualTo(offer);
+    }
+
+    @Test
+    void batchRollsBackAWriteFailureThenAcceptsExactlyOnce() throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        UUID a = readyForDelivery(customer, owner, 13.12);
+        UUID b = readyForDelivery(customer, owner, 13.13);
+        worker.poll();
+        UUID offer = batch(rider);
+        UUID last = a.compareTo(b) > 0 ? a : b;
+        doThrow(new IllegalStateException("Simulated failure on second order")).when(offers).closeOtherOffers(last);
+        decide(rider, offer, "accept").andExpect(status().isInternalServerError());
+        reset(offers);
+        assertThat(assigned(a)).isNull();
+        assertThat(assigned(b)).isNull();
+        assertThat(batch(rider)).isEqualTo(offer);
+        race(rider, offer, rider, offer);
+        assertThat(assigned(a)).isEqualTo(rider);
+        assertThat(assigned(b)).isEqualTo(rider);
+    }
+
+    @Test
+    void competingBatchesCannotExceedTwoSlots() throws Exception {
+        UUID rider = candidate(13.081, true, 0);
+        UUID a = readyForDelivery(customer, owner, 13.12);
+        UUID b = readyForDelivery(customer, owner, 13.13);
+        worker.poll();
+        UUID first = batch(rider);
+        UUID c = readyForDelivery(customer, owner, 13.12);
+        UUID d = readyForDelivery(customer, owner, 13.13);
+        worker.poll();
+        UUID second = db.queryForObject("select id from rider_offers where rider_id=? and id<>? and second_order_id is not null",
+                UUID.class, rider, first);
+        race(rider, first, rider, second);
+        assertThat(assigned(a)).isEqualTo(assigned(b));
+        assertThat(assigned(c)).isEqualTo(assigned(d));
+        assertThat(db.queryForObject("select count(*) from orders where rider_id=?", Integer.class, rider)).isEqualTo(2);
+    }
+
+    @Test
+    void parallelWorkersCannotDuplicateAnOrderAcrossOfferPositions() throws Exception {
+        candidate(13.081, true, 0);
+        UUID a = readyForDelivery(customer, owner, 13.12);
+        UUID b = readyForDelivery(customer, owner, 13.13);
+        try (var pool = Executors.newFixedThreadPool(4)) {
+            List<Future<?>> results = new ArrayList<>();
+            for (int i = 0; i < 4; i++) results.add(pool.submit(worker::poll));
+            for (var result : results) result.get(15, TimeUnit.SECONDS);
+        }
+        for (UUID id : List.of(a, b)) {
+            assertThat(db.queryForObject("""
+                    select count(*) from rider_offers where status='PENDING' and (order_id=? or second_order_id=?)
+                    """, Integer.class, id, id)).isOne();
+        }
     }
 
     private UUID readyOrder() throws Exception {

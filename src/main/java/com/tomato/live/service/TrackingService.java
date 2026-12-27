@@ -82,12 +82,7 @@ public class TrackingService {
     }
 
     private int travelMinutes(TrackingView order, double latitude, double longitude) {
-        double lat = Math.toRadians(order.getLatitude());
-        double destination = Math.toRadians(latitude);
-        double deltaLon = Math.toRadians(longitude - order.getLongitude());
-        double a = Math.pow(Math.sin((destination - lat) / 2), 2)
-                + Math.cos(lat) * Math.cos(destination) * Math.pow(Math.sin(deltaLon / 2), 2);
-        double distanceKm = 2 * 6371 * Math.asin(Math.sqrt(Math.min(1, a)));
+        double distanceKm = Geo.distanceKm(order.getLatitude(), order.getLongitude(), latitude, longitude);
         return (int) Math.ceil(distanceKm * 60 / speedKmh);
     }
 }

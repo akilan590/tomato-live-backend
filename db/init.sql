@@ -69,6 +69,8 @@ CREATE TABLE public.rider_locations (
 );
 
 CREATE TABLE public.rider_offers (
+    second_order_id uuid,
+    CONSTRAINT distinct_offer_orders CHECK (second_order_id <> order_id),
     id uuid NOT NULL,
     created_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
@@ -152,6 +154,8 @@ CREATE INDEX idx_dispatch_due ON public.dispatch_jobs USING btree (status, next_
 CREATE INDEX idx_offers_expiry ON public.rider_offers USING btree (status, expires_at);
 
 CREATE INDEX idx_offers_order ON public.rider_offers USING btree (order_id);
+CREATE INDEX idx_offers_second_order ON public.rider_offers (second_order_id);
+ALTER TABLE public.rider_offers ADD FOREIGN KEY (second_order_id) REFERENCES public.orders(id);
 
 CREATE INDEX idx_offers_rider_status ON public.rider_offers USING btree (rider_id, status);
 

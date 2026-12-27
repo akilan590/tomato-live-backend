@@ -44,6 +44,27 @@ Each array contains an ID and token per actor. Riders also include capacity and 
 5. Read `GET /api/orders/{id}` or subscribe with `curl.exe -N -H "Authorization: Bearer $token" "$baseUrl/api/orders/$id/track"`. The first tracking event is a snapshot. See [ETA limitations](ARCHITECTURE.md#tracking-and-support).
 6. As the customer, send `{"question":"Why is my order late?"}` or `{"question":"Where is my order?"}` to `POST /api/support/ask`.
 
+## Two-order dispatch
+
+For an existing installation, apply [db/add-batch-offers.sql](db/add-batch-offers.sql) once before deploying this version. New databases use [db/init.sql](db/init.sql) alone.
+
+To exercise batching, create a rider with two free slots. Create and pay for two orders with nearby restaurants and destinations, then mark both READY before the same worker poll. For a local demo, set `DISPATCH_POLL_MS=10000` to give yourself more time. Keep the rider online. Dispatch will send singles if there is no suitable partner or rider when a job runs.
+
+Use the rider JWT with `GET /api/riders/me/offers`. Each entry keeps `order_id` for older clients. Use `order_ids` for the full trip in pickup and delivery order.
+
+```json
+{
+  "offers": [{
+    "offer_id": "09f8cb5f-8b14-43fb-b5d5-d09dcde56d59",
+    "order_id": "ab49b458-3ec1-4810-a46b-60244abb9a62",
+    "order_ids": ["ab49b458-3ec1-4810-a46b-60244abb9a62", "68c57b09-8bc5-4496-a448-aa3a84f39ae1"],
+    "expires_at": "2026-12-27T09:30:30Z"
+  }]
+}
+```
+
+Send one bodyless POST to `/api/riders/me/offers/{offerId}/accept` or `/api/riders/me/offers/{offerId}/reject` within 30 seconds. The decision applies to every listed order. A successful acceptance leaves both READY. Report pickup and delivery separately for each order. See [route selection](ARCHITECTURE.md#two-order-trips).
+
 ## Delivery estimates
 
 For a delivery ETA, include an optional `destination` in the original `POST /api/orders` request.
@@ -73,6 +94,19 @@ $env:RUN_DB_TESTS = 'true'
 
 [Postman collections](postman/) cover auth, orders and signed payments. For the order flow set `baseUrl` and `restaurantId`. The status collection also needs raw `customerToken`, `restaurantToken` and `PAYMENT_WEBHOOK_SECRET` in a private environment.
 
+### Local concurrency and restart check
+
+With Docker running and Node.js 22 or later installed, run from the repository root
+
+```sh
+docker build -t tomato-live:final .
+node scripts/verify-runtime.mjs
+```
+
+This optional test creates its own Docker network, PostgreSQL 16 database, secrets and evaluation accounts. It exposes the 512 MB application container on a random loopback port. It kills only its own test application after two READY transactions, then starts a replacement with the same database. It checks replayed and distinct orders, dispatch recovery, capacity and competing offers. A second offer for one order is seeded directly in the disposable database to exercise the race. Twenty SSE clients connect, five disconnect and the remaining clients verify the latest position and final states after a burst of 500 pings. Containers and the network are removed on exit.
+
+The timings include local HTTP and database work. They describe a short burst on the test machine. They cannot establish sustained production throughput or hosted availability.
+
 ## Docker and Render with Neon
 
 1. Create an empty PostgreSQL database. Run [db/init.sql](db/init.sql) **once** in the Neon SQL editor or via psql as the schema owner. The production profile validates the schema. Existing databases need reviewed migrations before schema changes.
@@ -83,6 +117,9 @@ $env:RUN_DB_TESTS = 'true'
 | Optional setting | Default |
 |---|---|
 | DISPATCH_RADIUS_KM / DISPATCH_POLL_MS | 5 km / 1000 ms |
+| BATCH_MAX_SIZE | 2. Set to 1 for single offers only |
+| BATCH_PICKUP_KM / BATCH_DELIVERY_KM | 1 km between restaurants / 2 km between destinations |
+| BATCH_DETOUR_KM | 0.5 km extra distance over separate deliveries |
 | DISPATCH_IDLE_CHECK | PT30M in prod. PT0S keeps polling for multi-instance workers |
 | TRACKING_SPEED_KMH | 25 |
 | OLLAMA_BASE_URL / OLLAMA_MODEL / OLLAMA_TIMEOUT | http://127.0.0.1:11434 / qwen3.5:4b / PT15S |

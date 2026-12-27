@@ -11,6 +11,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.ErrorResponse;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -44,6 +45,12 @@ public class ApiExceptionHandler {
     @ExceptionHandler(OptimisticLockingFailureException.class)
     public ResponseEntity<ApiError> concurrentUpdate() {
         return ResponseEntity.status(409).body(new ApiError(409, "Concurrent update. Reload before retrying"));
+    }
+
+    @ExceptionHandler(AsyncRequestNotUsableException.class)
+    public void disconnected(AsyncRequestNotUsableException ex) {
+        // The response stream is already closed, so writing a JSON error would fail.
+        log.debug("Async response closed", ex);
     }
 
     @ExceptionHandler(Exception.class)

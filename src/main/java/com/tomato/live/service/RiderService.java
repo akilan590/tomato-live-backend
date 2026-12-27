@@ -80,18 +80,24 @@ public class RiderService {
     // This check does not reserve capacity. Assignment must recheck it atomically.
     @Transactional(readOnly = true)
     public boolean isEligibleForDispatch(UUID riderId) {
+        return isEligibleForDispatch(riderId, 1);
+    }
+
+    @Transactional(readOnly = true)
+    public boolean isEligibleForDispatch(UUID riderId, int slots) {
+        if (slots < 1 || slots > 2) return false;
         Rider rider = riders.findById(riderId).orElse(null);
         if (rider == null || !rider.isActive() || !rider.isAvailable()) {
             return false;
         }
         Instant cutoff = RiderLocation.onlineCutoff(Instant.now());
-        return locations.existsByIdAndUpdatedAtAfter(riderId, cutoff) && hasRemainingCapacity(rider);
+        return locations.existsByIdAndUpdatedAtAfter(riderId, cutoff) && hasRemainingCapacity(rider, slots);
     }
 
-    private boolean hasRemainingCapacity(Rider rider) {
+    private boolean hasRemainingCapacity(Rider rider, int slots) {
         long activeOrders = orders.countByRiderIdAndStatusNotIn(rider.getId(),
                 List.of(OrderStatus.DELIVERED, OrderStatus.CANCELLED));
-        return activeOrders < rider.getCapacity();
+        return activeOrders + slots <= rider.getCapacity();
     }
 
     @Transactional

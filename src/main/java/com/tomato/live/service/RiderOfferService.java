@@ -7,6 +7,7 @@ import com.tomato.live.entity.RiderOffer;
 import com.tomato.live.entity.UserRole;
 import com.tomato.live.repository.DispatchJobRepository;
 import com.tomato.live.repository.OrderRepository;
+import com.tomato.live.repository.PaymentRepository;
 import com.tomato.live.repository.RiderOfferRepository;
 import com.tomato.live.repository.RiderRepository;
 import org.springframework.context.ApplicationEventPublisher;
@@ -15,6 +16,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.util.List;
 import java.util.UUID;
 
 @Service
@@ -25,10 +27,12 @@ public class RiderOfferService {
     private final RiderRepository riders;
     private final RiderService riderService;
     private final DispatchJobRepository jobs;
+    private final PaymentRepository payments;
 
     public RiderOfferService(RiderOfferRepository offers, OrderRepository orders, RiderRepository riders,
                              RiderService riderService, DispatchJobRepository jobs,
-                             ApplicationEventPublisher events) {
+                             ApplicationEventPublisher events, PaymentRepository payments) {
+        this.payments = payments;
         this.offers = offers;
         this.orders = orders;
         this.riders = riders;
@@ -46,42 +50,54 @@ public class RiderOfferService {
 
     @Transactional
     public void accept(UUID riderId, UUID offerId) {
-        Order order = lockOwnedOrder(riderId, offerId);
+        RiderOffer offer = ownedOffer(riderId, offerId);
+        List<Order> members = lockOrders(offer);
         // Serialize all decisions for this rider before counting active assignments.
         Rider rider = lockRider(riderId);
-        if (!order.awaitingRider() || !riderService.isEligibleForDispatch(riderId)) {
+        if (members.stream().anyMatch(order -> !order.awaitingRider() || !payments.existsByOrderId(order.getId()))
+                || !riderService.isEligibleForDispatch(riderId, members.size())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Order or rider no longer eligible");
         }
-        decide(offerId, riderId, order.getId(), RiderOffer.Status.ACCEPTED);
-        order.assignRider(rider);
-        offers.closeOtherOffers(order.getId());
-        events.publishEvent(new TrackingService.OrderChanged(order.getId()));
+        decide(offerId, riderId, offer.getOrderId(), RiderOffer.Status.ACCEPTED);
+        for (Order order : members) {
+            order.assignRider(rider);
+            offers.closeOtherOffers(order.getId());
+            events.publishEvent(new TrackingService.OrderChanged(order.getId()));
+        }
     }
 
     @Transactional
     public void reject(UUID riderId, UUID offerId) {
-        Order order = lockOwnedOrder(riderId, offerId);
+        RiderOffer offer = ownedOffer(riderId, offerId);
+        List<Order> members = lockOrders(offer);
         lockRider(riderId);
-        decide(offerId, riderId, order.getId(), RiderOffer.Status.REJECTED);
-        requeueIfNeeded(order);
+        decide(offerId, riderId, offer.getOrderId(), RiderOffer.Status.REJECTED);
+        members.forEach(this::requeueIfNeeded);
     }
 
     @Transactional
     public void expire(UUID offerId) {
         RiderOffer offer = offers.findById(offerId).orElseThrow();
-        Order order = orders.findForUpdateById(offer.getOrderId()).orElseThrow();
+        List<Order> members = lockOrders(offer);
         if (offers.expire(offerId) == 1) {
-            requeueIfNeeded(order);
+            members.forEach(this::requeueIfNeeded);
         }
     }
 
-    private Order lockOwnedOrder(UUID riderId, UUID offerId) {
+    private RiderOffer ownedOffer(UUID riderId, UUID offerId) {
         RiderOffer offer = offers.findById(offerId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Offer not found"));
         if (!offer.getRiderId().equals(riderId)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Offer belongs to another rider");
         }
-        return orders.findForUpdateById(offer.getOrderId()).orElseThrow();
+        return offer;
+    }
+
+    private List<Order> lockOrders(RiderOffer offer) {
+        // Every decision locks the same rows in UUID order, independent of the trip sequence.
+        return offer.getOrderIds().stream().sorted()
+                .map(id -> orders.findForUpdateById(id).orElseThrow())
+                .toList();
     }
 
     private Rider lockRider(UUID riderId) {

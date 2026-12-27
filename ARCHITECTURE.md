@@ -35,10 +35,20 @@ The webhook reads at most 16 KiB and verifies the timestamp and HMAC-SHA256 over
 1. The READY transaction inserts a unique dispatch job. A rollback removes both changes. HTTP requests do not wait for rider selection.
 2. The scheduler handles expired offers, then reads up to 20 due jobs. Each job runs in its own transaction. PostgreSQL locks the job and order with `FOR UPDATE ... SKIP LOCKED`. A crash before commit leaves the job retryable.
 3. PostgreSQL calculates Haversine distances to the restaurant. Candidates must be active, available, within the configured radius and online. An indexed rider/status count excludes DELIVERED and CANCELLED. Previously offered riders are skipped. The nearest eligible rider gets a 30-second offer. With no candidate the job retries every five seconds for up to five attempts.
-4. Offers do not reserve capacity. Acceptance locks the order first, then the rider. Under PostgreSQL READ COMMITTED, a waiting request counts active assignments after obtaining the rider lock. It rechecks eligibility and requires an unassigned READY order. A conditional write checks offer ID, owner, order, PENDING status and database time. Assignment and offer completion commit together. READY remains unchanged.
+4. Offers do not reserve capacity. Acceptance locks all member orders in UUID order, then the rider. Under PostgreSQL READ COMMITTED, a waiting request counts active assignments after obtaining the rider lock. It rechecks eligibility and requires every order to be paid, unassigned and READY. A conditional write checks offer ID, owner, primary order, PENDING status and database time. Assignment and offer completion commit together. READY remains unchanged.
 5. Rejection and expiry serialize on the order. They reopen the existing job only if the order still needs a rider and no pending offer remains. The deadline is enforced even when the scheduler is late.
 
 Production polls on startup and while work is pending. An empty queue allows a 30-minute idle check interval. A local committed status or assignment event wakes the next scheduler tick. To run independent workers, set `DISPATCH_IDLE_CHECK=PT0S`. A sleeping host cannot process jobs. PostgreSQL keeps them for restart.
+
+## Two-order trips
+
+A nullable second order foreign key on the offer keeps a single decision, rider and expiry. The worker inspects up to 20 other due paid jobs with destinations, prioritizing a rough coordinate proximity to the pickup. It locks each candidate job and order with SKIP LOCKED and rechecks both offer positions for pending membership. Every application writer must follow this locking protocol. Under contention, skipped partners can receive singles.
+
+For pickups A and B and destinations a and b, use Haversine distances in kilometres. Check pickup and destination separation first. Compare A → B → a → b with B → A → b → a. Choose the shorter route and require its length to be at most the sum of A → a and B → b plus the detour allowance. The calculation excludes travel to the first pickup, road geometry, traffic and stop times. It does not guarantee a per-customer delay limit.
+
+Try the first compatible pair with a rider near its first pickup who has two free slots and no prior offer for either order. Otherwise immediately try a single. Both dispatch jobs complete in the offer creation transaction. Rejection or expiry requeues each still-eligible member independently. An invalid order prevents acceptance of the entire trip. Remaining READY orders can be retried after expiry.
+
+Each order keeps its own lifecycle and stream. One rider ping refreshes both orders using their own pickup or destination. ETA measures direct travel to that order's target and excludes intervening stops. Customers never receive a companion order ID through tracking.
 
 ## Tracking and support
 

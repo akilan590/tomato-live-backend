@@ -24,12 +24,12 @@ public interface RiderLocationRepository extends Repository<RiderLocation, UUID>
                     * power(sin(radians(l.longitude - :lng) / 2), 2)
                 ))) as distance_km
                 from rider_locations l join riders r on r.id = l.rider_id
-                where r.active and r.available and l.updated_at > :cutoff
+                where r.active and r.available and r.capacity >= :slots and l.updated_at > :cutoff
             ) candidates
             where distance_km <= :radiusKm
             order by distance_km, rider_id
             """, nativeQuery = true)
-    List<UUID> findNearby(double lat, double lng, double radiusKm, Instant cutoff);
+    List<UUID> findNearby(double lat, double lng, double radiusKm, Instant cutoff, int slots);
 
     @Modifying
     @Query(value = """

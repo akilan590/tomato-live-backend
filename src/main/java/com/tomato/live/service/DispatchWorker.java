@@ -6,6 +6,7 @@ import com.tomato.live.entity.Restaurant;
 import com.tomato.live.entity.RiderLocation;
 import com.tomato.live.entity.RiderOffer;
 import com.tomato.live.repository.DispatchJobRepository;
+import com.tomato.live.repository.PaymentRepository;
 import com.tomato.live.repository.RiderLocationRepository;
 import com.tomato.live.repository.RiderOfferRepository;
 import com.tomato.live.repository.RiderRepository;
@@ -19,6 +20,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.time.Duration;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 
 @Component
@@ -32,6 +35,8 @@ public class DispatchWorker {
     private final RiderOfferService offerService;
     private final TransactionTemplate transaction;
     private final double radiusKm;
+    private final BatchPlanner planner;
+    private final PaymentRepository payments;
     private volatile Instant nextCheck = Instant.EPOCH;
 
     @Value("${app.dispatch.idle-check:PT0S}")
@@ -40,7 +45,10 @@ public class DispatchWorker {
     public DispatchWorker(DispatchJobRepository jobs, RiderLocationRepository locations,
                           RiderRepository riders, RiderService riderService, RiderOfferRepository offers,
                           RiderOfferService offerService, TransactionTemplate transaction,
-                          @Value("${app.dispatch.radius-km}") double radiusKm) {
+                          @Value("${app.dispatch.radius-km}") double radiusKm,
+                          BatchPlanner planner, PaymentRepository payments) {
+        this.planner = planner;
+        this.payments = payments;
         if (!Double.isFinite(radiusKm) || radiusKm <= 0) {
             throw new IllegalArgumentException("Dispatch radius must be positive and finite");
         }
@@ -96,27 +104,65 @@ public class DispatchWorker {
     private void process(DispatchJob job) {
         job.start();
         Order order = job.getOrder();
-        if (!order.awaitingRider() || offers.existsByOrderIdAndStatus(order.getId(), RiderOffer.Status.PENDING)) {
+        if (!order.awaitingRider() || !payments.existsByOrderId(order.getId())
+                || offers.existsByOrderIdAndStatus(order.getId(), RiderOffer.Status.PENDING)) {
             job.complete();
             log.info("Skipping order {} because it no longer needs dispatch", order.getId());
             return;
         }
 
-        Restaurant restaurant = order.getRestaurant();
-        var previous = offers.previousRiders(order.getId());
-        var candidates = locations.findNearby(restaurant.getLatitude(), restaurant.getLongitude(),
-                radiusKm, RiderLocation.onlineCutoff(Instant.now()));
-        for (UUID riderId : candidates) {
-            if (!previous.contains(riderId) && riderService.isEligibleForDispatch(riderId)) {
-                offers.save(new RiderOffer(order, riders.getReferenceById(riderId)));
-                job.complete();
-                log.info("Creating offer for order {} and rider {}", order.getId(), riderId);
-                return;
-            }
+        Set<UUID> previous = offers.previousRiders(order.getId());
+        if (planner.canPair(order) && tryBatch(order, previous)) {
+            job.complete();
+            return;
+        }
+        if (offer(order, null, previous)) {
+            job.complete();
+            return;
         }
         job.retry();
         log.info("No eligible rider for order {} on attempt {}. Job {}",
                 order.getId(), job.getAttempts(), job.getStatus());
+    }
+
+    private boolean tryBatch(Order order, Set<UUID> previous) {
+        Restaurant pickup = order.getRestaurant();
+        var candidates = jobs.findBatchCandidates(order.getId(), Instant.now(), pickup.getLatitude(), pickup.getLongitude());
+        for (UUID jobId : candidates) {
+            // Both job and order are locked with SKIP LOCKED. Never wait on another worker's pair.
+            DispatchJob partner = jobs.lockDueJob(jobId, Instant.now()).orElse(null);
+            if (partner == null) continue;
+            Order other = partner.getOrder();
+            var route = planner.plan(order, other);
+            if (route.isEmpty() || offers.existsByOrderIdAndStatus(other.getId(), RiderOffer.Status.PENDING)
+                    || !payments.existsByOrderId(other.getId())) {
+                continue;
+            }
+
+            Set<UUID> excluded = new HashSet<>(previous);
+            excluded.addAll(offers.previousRiders(other.getId()));
+            // Try one compatible pair per job before falling back to a single offer.
+            if (!offer(route.get().first(), route.get().second(), excluded)) return false;
+            partner.start();
+            partner.complete();
+            return true;
+        }
+        return false;
+    }
+
+    private boolean offer(Order order, Order second, Set<UUID> previous) {
+        Restaurant restaurant = order.getRestaurant();
+        int slots = second == null ? 1 : 2;
+        var candidates = locations.findNearby(restaurant.getLatitude(), restaurant.getLongitude(),
+                radiusKm, RiderLocation.onlineCutoff(Instant.now()), slots);
+        for (UUID riderId : candidates) {
+            if (!previous.contains(riderId) && riderService.isEligibleForDispatch(riderId, slots)) {
+                offers.save(new RiderOffer(order, second, riders.getReferenceById(riderId)));
+                log.info("Creating offer for order {} and rider {}", order.getId(), riderId);
+                return true;
+            }
+        }
+        return false;
     }
 
     private void recordFailure(UUID id) {
