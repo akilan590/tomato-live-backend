@@ -7,6 +7,11 @@ import com.tomato.live.repository.OrderRepository.TrackingView;
 import com.tomato.live.service.DelayClassifier;
 import com.tomato.live.service.SupportRouter;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.RestClient;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -18,12 +23,15 @@ import static com.tomato.live.service.DelayClassifier.Reason.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.*;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.*;
 
 class SupportTest {
     @Test
     void onlyAllowedLookupsSurviveModelResponses() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        SupportRouter router = new SupportRouter("http://127.0.0.1:" + server.getAddress().getPort(),
+        SupportRouter router = new SupportRouter("ollama", "", "", "",
+                "http://127.0.0.1:" + server.getAddress().getPort(),
                 "test", Duration.ofSeconds(2));
         server.createContext("/api/chat", exchange -> {
             String prompt = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
@@ -63,6 +71,34 @@ class SupportTest {
         }
         assertThat(router.choose("Why is my order late?")).isEqualTo(SupportRouter.Lookup.DELAY);
         assertThat(router.choose("Is it overdue?")).isEqualTo(SupportRouter.Lookup.DELAY);
+    }
+
+    @Test
+    void cloudUsesOnlyAllowedToolsAndFallsBackOnQuotaErrors() {
+        String account = "a".repeat(32);
+        var router = new SupportRouter("cloudflare", account, "test-token", "cloud-model",
+                "http://localhost:11434", "", Duration.ofSeconds(2));
+        var client = (RestClient) ReflectionTestUtils.getField(router, "client");
+        var builder = client.mutate();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        ReflectionTestUtils.setField(router, "client", builder.build());
+        String url = "https://api.cloudflare.com/client/v4/accounts/" + account + "/ai/v1/chat/completions";
+        server.expect(requestTo(url)).andExpect(header("Authorization", "Bearer test-token"))
+                .andExpect(jsonPath("$.model").value("cloud-model"))
+                .andExpect(jsonPath("$.tools[1].function.name").value("order_delay"))
+                .andExpect(jsonPath("$.think").doesNotExist())
+                .andRespond(withSuccess("""
+                        {"choices":[{"message":{"tool_calls":[{"function":{"name":"order_delay","arguments":"{}"}}]}}]}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo(url)).andRespond(withSuccess("""
+                {"choices":[{"message":{"tool_calls":[{"function":{"name":"order_delay","arguments":"{\\"id\\":1}"}}]}}]}
+                """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo(url)).andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS));
+
+        assertThat(router.choose("What is the holdup?")).isEqualTo(SupportRouter.Lookup.DELAY);
+        assertThat(router.choose("Where is it?")).isEqualTo(SupportRouter.Lookup.STATUS);
+        assertThat(router.choose("Is it late?")).isEqualTo(SupportRouter.Lookup.DELAY);
+        server.verify();
     }
 
     @Test

@@ -1,12 +1,25 @@
 # Tomato Live
 
-A Java 21 delivery API built with Spring Boot, Spring Security, JPA and PostgreSQL. Customers place orders, restaurants prepare paid orders, and riders accept expiring offers. Server-Sent Events (SSE) carry status and location snapshots. Support answers use the same tracking data.
+Tomato Live is a Spring Boot API for food delivery. It coordinates payment verification, restaurant preparation, rider assignment and live tracking from checkout through delivery.
 
-One Spring application serves HTTP and runs the PostgreSQL-backed dispatch worker. See [architecture and transaction boundaries](ARCHITECTURE.md).
+**Java 21** · **Spring Boot** · **Spring Security** · **Spring Data JPA** · **PostgreSQL**
+
+[Local setup](#run-locally) · [Order walkthrough](#order-walkthrough) · [Tests](#tests) · [Deployment](#docker-and-render-with-neon) · [Architecture](ARCHITECTURE.md)
+
+| Capability | Behavior |
+| --- | --- |
+| Order creation | Customer-scoped idempotency keys protect retries. The server calculates totals from submitted items. |
+| Dispatch | Riders receive 30-second offers for one or two orders. Acceptance checks capacity under a database lock. |
+| Live tracking | Server-Sent Events (SSE) deliver status, rider location and estimated arrival to authorized viewers. |
+| Customer support | Two read-only lookups answer questions about progress and delays. Model routing is optional. |
 
 ## Run locally
 
-Install JDK 21 and PostgreSQL. Create a disposable database owned by the application user. From the project root in PowerShell 7, set the connection details and generate a local JWT key. Use an independent webhook secret.
+Install JDK 21 and PostgreSQL. Create a database named `tomato_live` owned by your development user. The repository includes the Maven wrapper.
+
+### Configure and start
+
+From the project root in PowerShell 7, set the connection details and generate a local JWT key. Use an independent webhook secret.
 
 ```powershell
 $env:DB_URL = 'jdbc:postgresql://localhost:5432/tomato_live'
@@ -20,13 +33,16 @@ java -jar target/tomato-live-0.0.1-SNAPSHOT.jar --spring.profiles.active=dev
 
 On Unix use `./mvnw`. The dev profile lets Hibernate initialize development tables. Store deployment secrets outside Git and keep the JWT key stable across restarts.
 
-- [Swagger UI](http://localhost:8080/docs) and [OpenAPI JSON](http://localhost:8080/api/docs) are public. Paste the raw JWT into **Authorize**.
+### Verify access
+
+- [Swagger UI](http://localhost:8080/docs) and [OpenAPI JSON](http://localhost:8080/api/docs) are public. Swagger uses same-origin requests. Paste the raw JWT into **Authorize**.
 - `GET /health` checks process liveness without querying PostgreSQL. `GET /api/health` also requires authentication.
 - `POST /api/auth/register` creates a customer with name, email and a password of at least 12 characters and at most 72 UTF-8 bytes. Login with email and password at `POST /api/auth/login`. Send `Authorization: Bearer <token>`. Tokens last one hour.
 
 ## Evaluation sandbox
 
-Set `EVAL_ACTORS_ENABLED=true` before startup on an isolated evaluation database. The route is absent by default. When enabled, anyone reaching it can mint working test tokens and create persistent accounts. Restrict access at the deployment boundary where possible and disable it after evaluation. Never connect this mode to real customer data.
+> [!WARNING]
+> Set `EVAL_ACTORS_ENABLED=true` before startup on an isolated evaluation database. The route is absent by default. When enabled, anyone reaching it can mint working test tokens and create persistent accounts. Restrict access at the deployment boundary where possible and disable it after evaluation. Never connect this mode to real customer data.
 
 ```http
 POST /api/eval/actors
@@ -37,11 +53,20 @@ Content-Type: application/json
 
 Each array contains an ID and token per actor. Riders also include capacity and start available with a location ping. Each count accepts 0–100, with at least one actor overall. Capacity accepts 1–100. Refresh rider locations within 60 seconds to stay eligible.
 
+## Order walkthrough
+
+Use the [Postman collections](postman/) with a separate token for each role.
+
 1. As a customer, send `POST /api/orders` with a unique `Idempotency-Key` and `{"restaurantId":"<uuid>","items":[{"name":"Pizza","quantity":2,"price":150}]}`. Replaying the same payload returns the existing order. Reusing the key for different items returns 409.
+
 2. Sign the exact JSON bytes of `{"id":"<unique-event-id>","type":"payment.succeeded","data":{"order_id":"<uuid>","amount":300}}`. Send to `POST /api/payments/webhook` with `X-Signature: t=<unix-seconds>,v1=<hex>`. Compute HMAC-SHA256 with the webhook secret over the ASCII timestamp, a period and the unmodified request body. The allowed clock difference is 300 seconds.
+
 3. As the restaurant, send `{"status":"ACCEPTED"}` then `{"status":"READY"}` to `POST /api/orders/{id}/status`.
+
 4. As the rider, use `GET /api/riders/me/offers` and `POST /api/riders/me/offers/{offerId}/accept` or `/reject`. Send `{"latitude":13.0827,"longitude":80.2707}` to `POST /api/riders/me/location`. The rider's own UUID also works in place of `me`. Use the status endpoint for PICKED_UP and DELIVERED.
+
 5. Read `GET /api/orders/{id}` or subscribe with `curl.exe -N -H "Authorization: Bearer $token" "$baseUrl/api/orders/$id/track"`. The first tracking event is a snapshot. See [ETA limitations](ARCHITECTURE.md#tracking-and-support).
+
 6. As the customer, send `{"question":"Why is my order late?"}` or `{"question":"Where is my order?"}` to `POST /api/support/ask`.
 
 ## Two-order dispatch
@@ -109,21 +134,50 @@ The timings include local HTTP and database work. They describe a short burst on
 
 ## Docker and Render with Neon
 
+The [Dockerfile](Dockerfile) selects the `prod` profile. Configure these values in the Render service environment and keep credentials out of Git.
+
+| Required variable | Value |
+| --- | --- |
+| `DB_URL` | `jdbc:postgresql://<host>/<database>?sslmode=require` |
+| `DB_USERNAME` | Neon database role |
+| `DB_PASSWORD` | Password for that role |
+| `JWT_SECRET` | Stable Base64-encoded signing key generated from 32 random bytes |
+| `PAYMENT_WEBHOOK_SECRET` | Independent secret shared with the payment sender |
+
 1. Create an empty PostgreSQL database. Run [db/init.sql](db/init.sql) **once** in the Neon SQL editor or via psql as the schema owner. The production profile validates the schema. Existing databases need reviewed migrations before schema changes.
-2. Build with `docker build -t tomato-live .` or select Docker as the Render web service runtime. The image uses the prod profile. Use a single instance and set the health path to `/health`.
-3. Set the five required variables from local setup in the host's secrets dashboard. For Neon use `jdbc:postgresql://<host>/<database>?sslmode=require`. For challenge evaluation supply the exact webhook secret from the brief, enable the evaluation flag and use only test data. The service reads `PORT` (default 8080).
-4. Check the public health URL, Swagger authorization, actor creation and the full order flow. Monitor availability and database usage. Free services can sleep or exhaust quotas, pausing dispatch and disconnecting streams. A health probe cannot guarantee uptime.
+2. Create a Render web service from the repository. Select Docker, use one instance and set the health check path to `/health`. Render supplies `PORT` (default locally: 8080).
+3. Keep `EVAL_ACTORS_ENABLED=false` for public deployments. For a private [evaluation sandbox](#evaluation-sandbox), use the webhook secret supplied by the evaluator.
+4. Deploy and check `/health`. Register and log in through `/docs` to verify database access. Run the order walkthrough with test accounts.
+
+Free hosts can sleep, pausing dispatch and disconnecting streams. Monitor database usage and reconnect tracking clients after a restart.
+
+## Configuration
 
 | Optional setting | Default |
 |---|---|
-| DISPATCH_RADIUS_KM / DISPATCH_POLL_MS | 5 km / 1000 ms |
-| BATCH_MAX_SIZE | 2. Set to 1 for single offers only |
-| BATCH_PICKUP_KM / BATCH_DELIVERY_KM | 1 km between restaurants / 2 km between destinations |
-| BATCH_DETOUR_KM | 0.5 km extra distance over separate deliveries |
-| DISPATCH_IDLE_CHECK | PT30M in prod. PT0S keeps polling for multi-instance workers |
-| TRACKING_SPEED_KMH | 25 |
-| OLLAMA_BASE_URL / OLLAMA_MODEL / OLLAMA_TIMEOUT | http://127.0.0.1:11434 / qwen3.5:4b / PT15S |
-| SUPPORT_PREPARATION / SUPPORT_ASSIGNMENT | PT30M / PT5M |
-| SUPPORT_LOCATION_AGE / SUPPORT_DELIVERY | PT60S / PT45M |
+| `DISPATCH_RADIUS_KM` / `DISPATCH_POLL_MS` | 5 km / 1000 ms |
+| `BATCH_MAX_SIZE` | 2. Set to 1 for single offers only |
+| `BATCH_PICKUP_KM` / `BATCH_DELIVERY_KM` | 1 km between restaurants / 2 km between destinations |
+| `BATCH_DETOUR_KM` | 0.5 km extra distance over separate deliveries |
+| `DISPATCH_IDLE_CHECK` | PT30M in prod. PT0S keeps polling for multi-instance workers |
+| `TRACKING_SPEED_KMH` | 25 |
+| `OLLAMA_BASE_URL` / `OLLAMA_MODEL` / `OLLAMA_TIMEOUT` | http://127.0.0.1:11434 / qwen3.5:4b / PT15S |
+| `SUPPORT_AI_PROVIDER` | ollama (default) or cloudflare |
+| `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | Required only for Cloudflare Workers AI |
+| `CLOUDFLARE_MODEL` | @cf/google/gemma-4-26b-a4b-it |
+| `SUPPORT_PREPARATION` / `SUPPORT_ASSIGNMENT` | PT30M / PT5M |
+| `SUPPORT_LOCATION_AGE` / `SUPPORT_DELIVERY` | PT60S / PT45M |
 
-Use a trusted Ollama server with a tool-capable model. The server receives the question through `POST /api/chat`. A hosted container cannot reach a laptop's localhost. Set an empty `OLLAMA_MODEL` to skip AI routing. Missing, invalid or timed-out calls use keyword routing and the same database lookups. Swagger is same-origin. No cross-origin browser access is enabled.
+### Support AI on Render
+
+Local development uses Ollama at `POST /api/chat`. An empty `OLLAMA_MODEL` disables model calls in Ollama mode.
+
+For hosted inference without a laptop, set these values in Render's Environment tab and redeploy.
+
+1. Set `SUPPORT_AI_PROVIDER` to `cloudflare`.
+2. Set `CLOUDFLARE_ACCOUNT_ID` to your Cloudflare account's 32-character ID.
+3. Store a Workers AI inference token for that account in `CLOUDFLARE_API_TOKEN`. Use the raw token without the Bearer prefix. Keep it out of Git and client requests.
+
+The backend calls [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/) directly. The provider receives the customer's question, including anything typed into it, plus fixed instructions and tool definitions. Java loads the actual order data using the authenticated identity. Both providers use the existing `OLLAMA_TIMEOUT` read timeout. Invalid responses, timeouts and [free quota](https://developers.cloudflare.com/workers-ai/platform/pricing/) errors fall back to keyword routing and the same database lookups.
+
+After deployment, ask a support question and check Workers AI usage for a successful request. A factual reply alone can also come from the fallback.
